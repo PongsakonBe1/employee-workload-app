@@ -9,6 +9,7 @@
 import admin from "firebase-admin";
 import { env } from "../config/env.js";
 import { pushMessageData } from "./pushMessage.js";
+import { readPushReminderSettings } from "./reminderSchedule.js";
 
 let firebaseApp = null;
 let firestoreDb = null;
@@ -139,7 +140,7 @@ export async function getUsersWithoutTodayLog(date) {
   initFirebase();
 
   try {
-    // 1. ดึง users ทั้งหมดที่มี fcmToken
+    // Ignore tokens retained on inactive or incomplete profiles.
     const usersSnapshot = await firestoreDb
       .collection("users")
       .where("fcmToken", "!=", null)
@@ -148,10 +149,10 @@ export async function getUsersWithoutTodayLog(date) {
     const usersWithToken = [];
     usersSnapshot.forEach((doc) => {
       const data = doc.data();
-      if (data.fcmToken && data.fcmToken.trim() !== "") {
+      if (data.active === true && typeof data.fcmToken === "string" && data.fcmToken.trim()) {
         usersWithToken.push({
           uid: doc.id,
-          token: data.fcmToken,
+          token: data.fcmToken.trim(),
           displayName: data.displayName || data.nickname || data.fullName || "",
         });
       }
@@ -191,9 +192,34 @@ export async function getUsersWithoutTodayLog(date) {
   }
 }
 
+function dailyReminderDispatch(date) {
+  initFirebase();
+  return firestoreDb.collection("dailyReminderDispatches").doc(date);
+}
+
+export async function claimDailyReminder(date) {
+  const dispatch = dailyReminderDispatch(date);
+  return firestoreDb.runTransaction(async (transaction) => {
+    if ((await transaction.get(dispatch)).exists) return false;
+
+    transaction.create(dispatch, {
+      status: "started",
+      startedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    return true;
+  });
+}
+
+export async function recordDailyReminderResult(date, result) {
+  await dailyReminderDispatch(date).update({
+    ...result,
+    finishedAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+}
+
 /**
  * ดึง reminder settings จาก Firestore
- * @returns {Promise<{reminderTime: string, reminderDays: string[]}>}
+ * @returns {Promise<{enabled: boolean, reminderTime: string, reminderDays: string[]}>}
  */
 export async function getReminderSettings() {
   initFirebase();
@@ -204,64 +230,9 @@ export async function getReminderSettings() {
       .doc("system")
       .get();
 
-    if (!settingsDoc.exists) {
-      // Default settings
-      return {
-        reminderTime: "17:00",
-        reminderDays: ["mon", "tue", "wed", "thu", "fri"],
-      };
-    }
-
-    const data = settingsDoc.data();
-    return {
-      reminderTime: data.reminderTime || "17:00",
-      reminderDays: data.reminderDays || ["mon", "tue", "wed", "thu", "fri"],
-    };
+    return readPushReminderSettings(settingsDoc.data());
   } catch (error) {
     console.error("❌ Failed to get reminder settings:", error.message);
-    console.warn("⚠️ Using default reminder settings due to Firestore error");
-    return {
-      reminderTime: "17:00",
-      reminderDays: ["mon", "tue", "wed", "thu", "fri"],
-    };
+    throw error;
   }
-}
-
-/**
- * ตรวจสอบว่าวันนี้อยู่ใน reminderDays หรือไม่
- * @param {string[]} reminderDays - Array ของวัน เช่น ["mon", "tue"]
- * @returns {boolean}
- */
-export function isReminderDay(reminderDays) {
-  const dayMap = {
-    0: "sun",
-    1: "mon",
-    2: "tue",
-    3: "wed",
-    4: "thu",
-    5: "fri",
-    6: "sat",
-  };
-
-  const today = dayMap[new Date().getDay()];
-  return reminderDays.includes(today);
-}
-
-/**
- * ตรวจสอบว่าเวลาปัจจุบันตรงกับ reminderTime หรือไม่ (±5 นาที)
- * @param {string} reminderTime - เวลาในรูปแบบ "HH:MM"
- * @returns {boolean}
- */
-export function isReminderTime(reminderTime) {
-  const now = new Date();
-  const currentHour = now.getHours();
-  const currentMinute = now.getMinutes();
-  const currentTime = currentHour * 60 + currentMinute;
-
-  const [hour, minute] = reminderTime.split(":").map(Number);
-  const targetTime = hour * 60 + minute;
-
-  // อนุญาต ±5 นาที
-  const diff = Math.abs(currentTime - targetTime);
-  return diff <= 5;
 }

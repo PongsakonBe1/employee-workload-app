@@ -15,16 +15,17 @@ import {
   getAllFCMTokens,
   getUsersWithoutTodayLog,
   getReminderSettings,
-  isReminderDay,
-  isReminderTime,
+  claimDailyReminder,
+  recordDailyReminderResult,
 } from "../services/fcm.js";
+import { isReminderTime, reminderClock } from "../services/reminderSchedule.js";
 
 const router = Router();
 
 // Initialize Firebase on module load
 try {
   initFirebase();
-} catch (error) {
+} catch {
   console.warn("⚠️ Firebase not initialized - notifications will fail");
 }
 
@@ -149,33 +150,36 @@ async function handleDailyReminder(req, res) {
     }
 
     // ดึง reminder settings
-    const { reminderTime, reminderDays } = await getReminderSettings();
+    const { enabled, reminderTime, reminderDays } = await getReminderSettings();
+    if (!enabled) {
+      return res.status(200).json({
+        success: true,
+        message: "Daily Push reminders are disabled",
+        sentCount: 0,
+      });
+    }
+
+    const now = new Date();
+    const { date: today, time: currentTime, day } = reminderClock(now);
 
     // ตรวจสอบว่าวันนี้เป็น reminder day
-    if (!isReminderDay(reminderDays)) {
+    if (!reminderDays.includes(day)) {
       return res.status(200).json({
         success: true,
         message: "Today is not a reminder day",
         sentCount: 0,
-        day: new Date().toLocaleDateString("en-US", { weekday: "long" }),
+        day: now.toLocaleDateString("en-US", { timeZone: "Asia/Bangkok", weekday: "long" }),
       });
     }
 
     // ตรวจสอบเวลา (±5 นาที)
-    if (!isReminderTime(reminderTime)) {
-      const now = new Date();
-      const currentTime = `${String(now.getHours()).padStart(2, "0")}:${String(
-        now.getMinutes()
-      ).padStart(2, "0")}`;
+    if (!isReminderTime(reminderTime, currentTime)) {
       return res.status(200).json({
         success: true,
         message: `Current time (${currentTime}) does not match reminder time (${reminderTime})`,
         sentCount: 0,
       });
     }
-
-    // ดึงวันที่วันนี้ในรูปแบบ YYYY-MM-DD
-    const today = new Date().toISOString().slice(0, 10);
 
     // ดึง users ที่ยังไม่ได้ลง
     const usersWithoutLog = await getUsersWithoutTodayLog(today);
@@ -188,14 +192,37 @@ async function handleDailyReminder(req, res) {
       });
     }
 
-    // ส่ง reminder
+    if (!(await claimDailyReminder(today))) {
+      return res.status(200).json({
+        success: true,
+        message: "Daily reminder already attempted",
+        sentCount: 0,
+        alreadyAttempted: true,
+      });
+    }
+
     const tokens = usersWithoutLog.map((u) => u.token);
     const title = "⏰ อย่าลืมบันทึกงานวันนี้";
     const body = `สวัสดี! คุณยังไม่ได้บันทึกงานวันนี้ (${today}) กรุณาแวะมาบันทึกงานก่อนเลิกงานนะคะ`;
 
-    const response = await sendToTokens(tokens, title, body, {
-      type: "daily_reminder",
-      date: today,
+    // Keep the claim if FCM might have accepted the send or the result write fails.
+    let response;
+    try {
+      response = await sendToTokens(tokens, title, body, {
+        type: "daily_reminder",
+        date: today,
+      });
+    } catch (sendError) {
+      await recordDailyReminderResult(today, { status: "unconfirmed" }).catch((recordError) => {
+        console.error("Failed to record unconfirmed daily reminder:", recordError.message);
+      });
+      throw sendError;
+    }
+
+    await recordDailyReminderResult(today, {
+      status: "completed",
+      sentCount: response.successCount,
+      failedCount: response.failureCount,
     });
 
     return res.status(200).json({
@@ -210,7 +237,6 @@ async function handleDailyReminder(req, res) {
     return res.status(500).json({
       success: false,
       message: "Failed to send daily reminder",
-      error: error.message,
     });
   }
 }
