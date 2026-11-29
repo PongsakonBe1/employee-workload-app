@@ -15,10 +15,12 @@ import {
   getAllFCMTokens,
   getUsersWithoutTodayLog,
   getReminderSettings,
+  getPushShiftSchedule,
   claimDailyReminder,
+  claimShiftReminders,
   recordDailyReminderResult,
 } from "../services/fcm.js";
-import { isReminderTime, reminderClock } from "../services/reminderSchedule.js";
+import { isReminderTime, reminderClock, shiftRecipientIds, shiftReminderSlot } from "../services/reminderSchedule.js";
 
 const router = Router();
 
@@ -160,10 +162,21 @@ async function handleDailyReminder(req, res) {
     }
 
     const now = new Date();
-    const { date: today, time: currentTime, day } = reminderClock(now);
+    const clock = reminderClock(now);
+    const { date: today, time: currentTime, day } = clock;
+    const schedule = await getPushShiftSchedule();
+    const usesShifts = schedule?.mode === "term" || schedule?.mode === "break";
+    const slot = usesShifts ? shiftReminderSlot(schedule.mode, clock) : null;
+    if (usesShifts && !slot) {
+      return res.status(200).json({ success: true, sentCount: 0, message: "No shift reminder due" });
+    }
+    // Reject unknown stored modes so a malformed schedule cannot broaden delivery.
+    if (schedule && !usesShifts && schedule.mode !== "legacy") {
+      return res.status(200).json({ success: true, sentCount: 0, message: "Invalid shift reminder mode" });
+    }
 
     // ตรวจสอบว่าวันนี้เป็น reminder day
-    if (!reminderDays.includes(day)) {
+    if (!usesShifts && !reminderDays.includes(day)) {
       return res.status(200).json({
         success: true,
         message: "Today is not a reminder day",
@@ -173,7 +186,7 @@ async function handleDailyReminder(req, res) {
     }
 
     // ตรวจสอบเวลา (±5 นาที)
-    if (!isReminderTime(reminderTime, currentTime)) {
+    if (!usesShifts && !isReminderTime(reminderTime, currentTime)) {
       return res.status(200).json({
         success: true,
         message: `Current time (${currentTime}) does not match reminder time (${reminderTime})`,
@@ -181,8 +194,13 @@ async function handleDailyReminder(req, res) {
       });
     }
 
-    // ดึง users ที่ยังไม่ได้ลง
-    const usersWithoutLog = await getUsersWithoutTodayLog(today);
+    const eligibleIds = usesShifts ? shiftRecipientIds(schedule, clock, slot) : null;
+    if (eligibleIds?.length === 0) {
+      return res.status(200).json({ success: true, sentCount: 0, message: "No one assigned to this reminder" });
+    }
+    const usersWithoutLog = usesShifts
+      ? await getUsersWithoutTodayLog(today, eligibleIds)
+      : await getUsersWithoutTodayLog(today);
 
     if (usersWithoutLog.length === 0) {
       return res.status(200).json({
@@ -192,7 +210,10 @@ async function handleDailyReminder(req, res) {
       });
     }
 
-    if (!(await claimDailyReminder(today))) {
+    const recipients = usesShifts
+      ? await claimShiftReminders(today, usersWithoutLog)
+      : await claimDailyReminder(today) ? usersWithoutLog : [];
+    if (recipients.length === 0) {
       return res.status(200).json({
         success: true,
         message: "Daily reminder already attempted",
@@ -201,7 +222,10 @@ async function handleDailyReminder(req, res) {
       });
     }
 
-    const tokens = usersWithoutLog.map((u) => u.token);
+    const tokens = [...new Set(recipients.map(user => user.token))];
+    const recordOutcome = result => usesShifts
+      ? recordDailyReminderResult(today, result, slot)
+      : recordDailyReminderResult(today, result);
     const title = "⏰ อย่าลืมบันทึกงานวันนี้";
     const body = `สวัสดี! คุณยังไม่ได้บันทึกงานวันนี้ (${today}) กรุณาแวะมาบันทึกงานก่อนเลิกงานนะคะ`;
 
@@ -213,13 +237,13 @@ async function handleDailyReminder(req, res) {
         date: today,
       });
     } catch (sendError) {
-      await recordDailyReminderResult(today, { status: "unconfirmed" }).catch((recordError) => {
+      await recordOutcome({ status: "unconfirmed" }).catch((recordError) => {
         console.error("Failed to record unconfirmed daily reminder:", recordError.message);
       });
       throw sendError;
     }
 
-    await recordDailyReminderResult(today, {
+    await recordOutcome({
       status: "completed",
       sentCount: response.successCount,
       failedCount: response.failureCount,
@@ -230,7 +254,7 @@ async function handleDailyReminder(req, res) {
       message: `Daily reminder sent to ${response.successCount} users`,
       sentCount: response.successCount,
       failedCount: response.failureCount,
-      targetUsers: usersWithoutLog.length,
+      targetUsers: recipients.length,
     });
   } catch (error) {
     console.error("❌ Daily reminder failed:", error.message);

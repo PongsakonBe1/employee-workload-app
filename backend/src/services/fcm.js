@@ -136,10 +136,11 @@ export async function getAllFCMTokens() {
  * @param {string} date - วันที่ในรูปแบบ YYYY-MM-DD
  * @returns {Promise<Array<{uid: string, token: string, displayName: string}>>}
  */
-export async function getUsersWithoutTodayLog(date) {
+export async function getUsersWithoutTodayLog(date, eligibleIds) {
   initFirebase();
 
   try {
+    const eligible = eligibleIds && new Set(eligibleIds);
     // Ignore tokens retained on inactive or incomplete profiles.
     const usersSnapshot = await firestoreDb
       .collection("users")
@@ -148,6 +149,7 @@ export async function getUsersWithoutTodayLog(date) {
 
     const usersWithToken = [];
     usersSnapshot.forEach((doc) => {
+      if (eligible && !eligible.has(doc.id)) return;
       const data = doc.data();
       if (data.active === true && typeof data.fcmToken === "string" && data.fcmToken.trim()) {
         usersWithToken.push({
@@ -210,11 +212,42 @@ export async function claimDailyReminder(date) {
   });
 }
 
-export async function recordDailyReminderResult(date, result) {
-  await dailyReminderDispatch(date).update({
+export async function claimShiftReminders(date, recipients) {
+  const dispatch = dailyReminderDispatch(date);
+  return firestoreDb.runTransaction(async transaction => {
+    const snapshot = await transaction.get(dispatch);
+    const state = snapshot.data();
+    // A legacy claim may have sent to any eligible person on this date.
+    if (snapshot.exists && state.mode !== "shifts") return [];
+    const claimed = new Set(state?.claimedUsers ?? []);
+    const pending = recipients.filter(recipient => !claimed.has(recipient.uid));
+    if (pending.length > 0) {
+      transaction.set(dispatch, {
+        mode: "shifts",
+        claimedUsers: [...claimed, ...pending.map(recipient => recipient.uid)],
+      }, { merge: true });
+    }
+    return pending;
+  });
+}
+
+export async function recordDailyReminderResult(date, result, slot) {
+  const dispatch = dailyReminderDispatch(date);
+  const outcome = {
     ...result,
     finishedAt: admin.firestore.FieldValue.serverTimestamp(),
-  });
+  };
+  if (slot) {
+    await dispatch.set({ outcomes: { [slot]: outcome } }, { merge: true });
+  } else {
+    await dispatch.update(outcome);
+  }
+}
+
+export async function getPushShiftSchedule() {
+  initFirebase();
+  const snapshot = await firestoreDb.collection("settings").doc("pushShiftSchedule").get();
+  return snapshot.data();
 }
 
 /**
