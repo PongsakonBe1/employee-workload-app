@@ -1,5 +1,15 @@
 import { createResourceStatusFeed } from "./resourceStatus.js";
 import { RESOURCE_STATUS_INDEX_PATH, RESOURCE_STATUS_INDEX_VERSION } from "./resourceStatusIndex.js";
+import { effectiveDutyWindow, reminderClock } from "../services/reminderSchedule.js";
+
+async function readOwnDutyWindow(db, uid) {
+  try {
+    const snapshot = await db.doc("settings/pushShiftSchedule").get();
+    return effectiveDutyWindow(snapshot.data(), reminderClock(), uid);
+  } catch {
+    return null;
+  }
+}
 
 export function createResourceStatusHandler(getFirebase) {
   let feed;
@@ -33,7 +43,9 @@ export function createResourceStatusHandler(getFirebase) {
       const index = (await db.doc(RESOURCE_STATUS_INDEX_PATH).get()).data();
       if (closed || index?.version !== RESOURCE_STATUS_INDEX_VERSION || index.ready !== true) return res.sendStatus(503);
       feed ??= createResourceStatusFeed(db);
-      return res.json(await feed.read());
+      const [status, dutyWindow] = await Promise.all([feed.read(), readOwnDutyWindow(db, identity.uid)]);
+      if (closed) return res.sendStatus(503);
+      return res.json({ ...status, dutyWindow });
     } catch {
       return res.sendStatus(503);
     }

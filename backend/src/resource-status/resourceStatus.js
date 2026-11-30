@@ -4,13 +4,13 @@ import { RESOURCE_ROOM_IDS, worklogResourceEvents, worklogResourceTime } from ".
 const fill = (keys, value) => Object.fromEntries(keys.map(key => [key, value]));
 const text = value => typeof value === "string" ? value : "";
 
-function loanStartTime(log) {
+function recordedInstant(log) {
   try {
     const { timestamp, assumedTime } = worklogResourceTime(log);
     if (assumedTime) return undefined;
     return (timestamp instanceof Date ? timestamp : new Date(timestamp.toMillis())).toISOString();
   } catch {
-    // Older loans may have a time of day but no trustworthy instant.
+    // Older worklogs may have a time of day but no trustworthy instant.
     return undefined;
   }
 }
@@ -24,13 +24,19 @@ function indexedEvent(log, id, conditionOnly = false) {
 
 export function projectIndexedResourceStatus(latest, lastConditions, equipment) {
   const roomStatus = fill(RESOURCE_ROOM_IDS, "available");
+  const roomOpenedAt = {};
   const equipmentStatus = Object.fromEntries(Object.keys(EQUIPMENT_LABELS).map(kind => [kind, {}]));
   const equipmentConditions = {};
   const details = {};
 
   for (const id of RESOURCE_ROOM_IDS) {
-    const event = indexedEvent(latest.get(id), id);
+    const log = latest.get(id);
+    const event = indexedEvent(log, id);
     if (event) roomStatus[id] = event.status;
+    if (event?.status === "in_use") {
+      const openedAt = recordedInstant(log);
+      if (openedAt) roomOpenedAt[id] = openedAt;
+    }
   }
 
   for (const { id, kind } of equipment) {
@@ -45,12 +51,12 @@ export function projectIndexedResourceStatus(latest, lastConditions, equipment) 
     if (condition) equipmentConditions[id] = condition;
     equipmentStatus[kind][id] = event?.status ?? "available";
     if (event?.status === "in_use") {
-      const loanStartedAt = loanStartTime(log);
+      const loanStartedAt = recordedInstant(log);
       details[id] = { user: text(log.recipient).slice(0, 128), time: text(log.time).slice(0, 5), action: "ยืม" };
       if (loanStartedAt) details[id].loanStartedAt = loanStartedAt;
     }
   }
-  return { roomStatus, equipmentStatus, equipmentConditions, details, equipmentCatalog: equipment };
+  return { roomStatus, roomOpenedAt, equipmentStatus, equipmentConditions, details, equipmentCatalog: equipment };
 }
 
 const lookupKey = (id, condition) => `${id}:${condition}`;

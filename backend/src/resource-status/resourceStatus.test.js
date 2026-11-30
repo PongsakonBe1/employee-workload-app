@@ -40,3 +40,15 @@ describe("resource status active loan start time", () => {
     expect(result.details).toEqual({});
   });
 });
+
+it("exposes the opening time only for rooms that are still open and have a known instant", () => {
+  const opened = { minorTask: "เปิดห้องเรียนชั้น 4", createdAt: Timestamp.fromDate(new Date("2026-11-30T10:10:00Z")) };
+  const latest = new Map([
+    ["402", { ...opened, room: "402" }],
+    ["406", { ...opened, room: "406", createdAt: undefined, time: "17:10" }],
+    ["407", { ...opened, room: "407", minorTask: "ปิดห้องเรียนชั้น 4" }],
+  ]);
+  const result = projectIndexedResourceStatus(latest, new Map(), []);
+  expect(result.roomStatus).toMatchObject({ 402: "in_use", 406: "in_use", 407: "available" });
+  expect(result.roomOpenedAt).toEqual({ 402: "2026-11-30T10:10:00.000Z" });
+});

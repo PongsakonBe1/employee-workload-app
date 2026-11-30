@@ -60,6 +60,18 @@ export function effectiveShiftFor(schedule, { date, day }, uid) {
   return ["morning", "evening", "both"].includes(shift) ? shift : null;
 }
 
+export function effectiveDutyWindow(schedule, clock, uid) {
+  if (schedule?.mode !== "term" && schedule?.mode !== "break") return null;
+  const shift = effectiveShiftFor(schedule, clock, uid);
+  if (!shift) return null;
+  const night = schedule.mode === "term" && clock.day !== "sat";
+  return {
+    date: clock.date,
+    start: night && shift === "evening" ? "16:00" : "08:30",
+    end: night && shift !== "morning" ? "21:00" : "16:00",
+  };
+}
+
 export function shiftRecipientIds(schedule, { date, day }, slot) {
   const override = schedule.overrides?.[date];
   if (override?.closed === true) return [];
