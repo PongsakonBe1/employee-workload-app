@@ -21,6 +21,7 @@ import {
   recordDailyReminderResult,
 } from "../services/fcm.js";
 import { isReminderTime, reminderClock, shiftRecipientIds, shiftReminderSlot } from "../services/reminderSchedule.js";
+import { getPushPublicHoliday } from "../services/pushPublicHolidays.js";
 
 const router = Router();
 
@@ -164,6 +165,9 @@ async function handleDailyReminder(req, res) {
     const now = new Date();
     const clock = reminderClock(now);
     const { date: today, time: currentTime, day } = clock;
+    if (getPushPublicHoliday(today)) {
+      return res.status(200).json({ success: true, sentCount: 0, message: "No daily reminder on a public holiday" });
+    }
     const schedule = await getPushShiftSchedule();
     const usesShifts = schedule?.mode === "term" || schedule?.mode === "break";
     const slot = usesShifts ? shiftReminderSlot(schedule.mode, clock) : null;

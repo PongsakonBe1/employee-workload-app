@@ -177,10 +177,10 @@ it("opens neither round early and sends to the correct recipients in each Bangko
 });
 
 it.each([
-  ["term", "2026-12-05T08:45:00Z", ["weekend"]],
-  ["term", "2026-12-05T13:45:00Z", []],
-  ["term", "2026-12-06T08:45:00Z", []],
-  ["break", "2026-12-05T08:45:00Z", []],
+  ["term", "2026-12-12T08:45:00Z", ["weekend"]],
+  ["term", "2026-12-12T13:45:00Z", []],
+  ["term", "2026-12-13T08:45:00Z", []],
+  ["break", "2026-12-12T08:45:00Z", []],
   ["break", "2026-11-30T08:45:00Z", ["morning", "evening", "both", "relief"]],
   ["break", "2026-11-30T13:45:00Z", []],
 ])("applies the %s shift calendar at %s", async (mode, instant, recipients) => {
@@ -195,6 +195,29 @@ it.each([
     expect(fcm.getUsersWithoutTodayLog).not.toHaveBeenCalled();
   }
   expect(fcm.sendToTokens).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["term", "2026-12-05T08:45:00Z"],
+  ["term", "2026-12-07T13:45:00Z"],
+  ["break", "2026-12-10T08:45:00Z"],
+  ["legacy", "2026-12-16T10:00:00Z"],
+  ["term", "2027-02-22T08:45:00Z"],
+])("skips public, substitute, and official special holidays in %s mode (%s)", async (mode, instant) => {
+  fcm.getPushShiftSchedule.mockResolvedValue({ ...termSchedule, mode });
+  vi.setSystemTime(new Date(instant));
+
+  expect(await runDailyReminder()).toMatchObject({ sentCount: 0, message: "No daily reminder on a public holiday" });
+  expect(fcm.getUsersWithoutTodayLog).not.toHaveBeenCalled();
+  expect(fcm.claimDailyReminder).not.toHaveBeenCalled();
+  expect(fcm.claimShiftReminders).not.toHaveBeenCalled();
+  expect(fcm.sendToTokens).not.toHaveBeenCalled();
+});
+
+it("continues the normal reminder on an observance that is not a public holiday", async () => {
+  vi.setSystemTime(new Date("2026-02-17T10:00:00Z"));
+  fcm.getReminderSettings.mockResolvedValue({ enabled: true, reminderTime: "17:00", reminderDays: ["tue"] });
+  expect((await runDailyReminder()).sentCount).toBe(1);
 });
 
 it("skips a holiday, an empty roster, and a corrupt mode without reading recipients", async () => {

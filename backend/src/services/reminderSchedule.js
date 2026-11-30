@@ -1,3 +1,5 @@
+import { getPushPublicHoliday } from "./pushPublicHolidays.js";
+
 const formatter = new Intl.DateTimeFormat("en-GB", {
   timeZone: "Asia/Bangkok", weekday: "short", year: "numeric", month: "2-digit", day: "2-digit",
   hour: "2-digit", minute: "2-digit", hourCycle: "h23",
@@ -30,17 +32,32 @@ export function isValidReminderTime(value) {
   return typeof value === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
 }
 
+const toMinutes = value => Number(value.slice(0, 2)) * 60 + Number(value.slice(3));
+
 export function isReminderTime(scheduled, localTime) {
-  const toMinutes = value => Number(value.slice(0, 2)) * 60 + Number(value.slice(3));
   return Math.abs(toMinutes(localTime) - toMinutes(scheduled)) <= 5;
 }
 
-export function shiftReminderSlot(mode, { day, time }) {
+export function shiftReminderTimes(mode, day) {
   const weekday = defaultPushReminderDays.includes(day);
-  if (!weekday && !(mode === "term" && day === "sat")) return null;
-  if (time >= "15:45" && time <= "15:50") return "15:45";
-  if (mode === "term" && weekday && time >= "20:45" && time <= "20:50") return "20:45";
-  return null;
+  if (!weekday && !(mode === "term" && day === "sat")) return [];
+  return mode === "term" && weekday ? ["15:45", "20:45"] : ["15:45"];
+}
+
+export function shiftReminderSlot(mode, { day, time }) {
+  return shiftReminderTimes(mode, day).find(slot => {
+    const delay = toMinutes(time) - toMinutes(slot);
+    return delay >= 0 && delay <= 5;
+  }) ?? null;
+}
+
+export function effectiveShiftFor(schedule, { date, day }, uid) {
+  const override = schedule.overrides?.[date];
+  if (getPushPublicHoliday(date) || override?.closed === true || !shiftReminderTimes(schedule.mode, day).length) return null;
+  const daily = override?.shifts ?? {};
+  const shift = Object.hasOwn(daily, uid) ? daily[uid] : schedule.weekly?.[uid]?.[day];
+  if (day === "sat") return shift === "morning" ? shift : null;
+  return ["morning", "evening", "both"].includes(shift) ? shift : null;
 }
 
 export function shiftRecipientIds(schedule, { date, day }, slot) {
@@ -50,9 +67,8 @@ export function shiftRecipientIds(schedule, { date, day }, slot) {
   const weekly = schedule.weekly ?? {};
   const daily = override?.shifts ?? {};
   return [...new Set([...Object.keys(weekly), ...Object.keys(daily)])].filter(uid => {
-    const shift = Object.hasOwn(daily, uid) ? daily[uid] : weekly[uid]?.[day];
-    if (!["morning", "evening", "both"].includes(shift)) return false;
-    if (day === "sat" && shift !== "morning") return false;
+    const shift = effectiveShiftFor(schedule, { date, day }, uid);
+    if (!shift) return false;
     const endsAtNight = schedule.mode === "term" && day !== "sat" && shift !== "morning";
     return slot === (endsAtNight ? "20:45" : "15:45");
   });
