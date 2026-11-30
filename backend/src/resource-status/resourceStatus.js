@@ -1,8 +1,19 @@
 import { EQUIPMENT_LABELS, equipmentCatalog } from "./equipmentCatalog.js";
-import { RESOURCE_ROOM_IDS, worklogResourceEvents } from "./resourceStatusIndex.js";
+import { RESOURCE_ROOM_IDS, worklogResourceEvents, worklogResourceTime } from "./resourceStatusIndex.js";
 
 const fill = (keys, value) => Object.fromEntries(keys.map(key => [key, value]));
 const text = value => typeof value === "string" ? value : "";
+
+function loanStartTime(log) {
+  try {
+    const { timestamp, assumedTime } = worklogResourceTime(log);
+    if (assumedTime) return undefined;
+    return (timestamp instanceof Date ? timestamp : new Date(timestamp.toMillis())).toISOString();
+  } catch {
+    // Older loans may have a time of day but no trustworthy instant.
+    return undefined;
+  }
+}
 
 function indexedEvent(log, id, conditionOnly = false) {
   if (!log) return null;
@@ -34,7 +45,9 @@ export function projectIndexedResourceStatus(latest, lastConditions, equipment) 
     if (condition) equipmentConditions[id] = condition;
     equipmentStatus[kind][id] = event?.status ?? "available";
     if (event?.status === "in_use") {
+      const loanStartedAt = loanStartTime(log);
       details[id] = { user: text(log.recipient).slice(0, 128), time: text(log.time).slice(0, 5), action: "ยืม" };
+      if (loanStartedAt) details[id].loanStartedAt = loanStartedAt;
     }
   }
   return { roomStatus, equipmentStatus, equipmentConditions, details, equipmentCatalog: equipment };
