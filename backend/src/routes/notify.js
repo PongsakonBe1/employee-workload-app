@@ -8,6 +8,8 @@
  */
 
 import { Router } from "express";
+import { timingSafeEqual } from "node:crypto";
+import { FieldValue } from "firebase-admin/firestore";
 import { env } from "../config/env.js";
 import {
   initFirebase,
@@ -22,6 +24,7 @@ import {
 } from "../services/fcm.js";
 import { isReminderTime, reminderClock, shiftRecipientIds, shiftReminderSlot } from "../services/reminderSchedule.js";
 import { getPushPublicHoliday } from "../services/pushPublicHolidays.js";
+import { runOperationalReminders } from "../services/operationalReminders.js";
 
 const router = Router();
 
@@ -271,6 +274,28 @@ async function handleDailyReminder(req, res) {
 
 router.get("/daily-reminder", handleDailyReminder);
 router.post("/daily-reminder", handleDailyReminder);
+
+router.post("/operational-reminders", async (req, res) => {
+  const provided = req.get("x-cron-secret");
+  const expected = env.cronSecret;
+  if (!provided || !expected || Buffer.byteLength(provided) !== Buffer.byteLength(expected) ||
+      !timingSafeEqual(Buffer.from(provided), Buffer.from(expected))) return res.sendStatus(401);
+  const roomEnabled = process.env.ENABLE_ROOM_PREPARATION_PUSH === "true";
+  const examEnabled = process.env.ENABLE_DL_DUTY_PUSH === "true";
+  if (!roomEnabled && !examEnabled) return res.json({ room: 0, exam: 0 });
+  try {
+    const [room, exam] = await runOperationalReminders({
+      db: initFirebase().firestore(), sendToTokens, timestamp: () => FieldValue.serverTimestamp(), roomEnabled, examEnabled,
+    });
+    const result = {
+      room: room.status === "fulfilled" ? room.value : "unavailable",
+      exam: exam.status === "fulfilled" ? exam.value : "unavailable",
+    };
+    return res.status(room.status === "fulfilled" && exam.status === "fulfilled" ? 200 : 503).json(result);
+  } catch {
+    return res.sendStatus(503);
+  }
+});
 
 /**
  * Test Notification (Development only)

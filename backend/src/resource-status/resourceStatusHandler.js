@@ -1,11 +1,11 @@
-import { createResourceStatusFeed } from "./resourceStatus.js";
+import { createResourceStatusFeed, readRoomUseToday } from "./resourceStatus.js";
 import { RESOURCE_STATUS_INDEX_PATH, RESOURCE_STATUS_INDEX_VERSION } from "./resourceStatusIndex.js";
 import { effectiveDutyWindow, reminderClock } from "../services/reminderSchedule.js";
 
-async function readOwnDutyWindow(db, uid) {
+async function readOwnDutyWindow(db, uid, clock) {
   try {
     const snapshot = await db.doc("settings/pushShiftSchedule").get();
-    return effectiveDutyWindow(snapshot.data(), reminderClock(), uid);
+    return effectiveDutyWindow(snapshot.data(), clock, uid);
   } catch {
     return null;
   }
@@ -43,9 +43,13 @@ export function createResourceStatusHandler(getFirebase) {
       const index = (await db.doc(RESOURCE_STATUS_INDEX_PATH).get()).data();
       if (closed || index?.version !== RESOURCE_STATUS_INDEX_VERSION || index.ready !== true) return res.sendStatus(503);
       feed ??= createResourceStatusFeed(db);
-      const [status, dutyWindow] = await Promise.all([feed.read(), readOwnDutyWindow(db, identity.uid)]);
+      const now = new Date();
+      const clock = reminderClock(now);
+      const [status, dutyWindow, roomUseToday] = await Promise.all([
+        feed.read(), readOwnDutyWindow(db, identity.uid, clock), readRoomUseToday(db, clock.date, now),
+      ]);
       if (closed) return res.sendStatus(503);
-      return res.json({ ...status, dutyWindow });
+      return res.json({ ...status, dutyWindow, roomUseToday });
     } catch {
       return res.sendStatus(503);
     }

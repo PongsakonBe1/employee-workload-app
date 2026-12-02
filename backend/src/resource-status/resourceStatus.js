@@ -22,6 +22,46 @@ function indexedEvent(log, id, conditionOnly = false) {
   return event;
 }
 
+export async function readRoomUseToday(db, date, now = new Date()) {
+  const midnight = new Date(`${date}T00:00:00+07:00`);
+  const roomHistory = await Promise.all(RESOURCE_ROOM_IDS.filter(id => id.startsWith("4")).map(async id => {
+    try {
+      const query = db.collection("worklogs").where("resourceKeys", "array-contains", id);
+      const [previous, today] = await db.runTransaction(async transaction => Promise.all([
+        transaction.get(query.where("resourceRecordedAt", "<", midnight).orderBy("resourceRecordedAt", "desc").limit(1)),
+        transaction.get(query.where("resourceRecordedAt", ">=", midnight).where("resourceRecordedAt", "<=", now)
+          .orderBy("resourceRecordedAt", "desc").limit(101)),
+      ]), { readOnly: true });
+      if (today.docs.length > 100) return [id, null];
+      const clips = [];
+      let openedAt = null;
+      const before = previous.docs[0]?.data();
+      if (indexedEvent(before, id)?.status === "in_use") {
+        openedAt = recordedInstant(before);
+        if (!openedAt) return [id, null];
+      }
+      for (const document of [...today.docs].reverse()) {
+        const log = document.data();
+        const instant = recordedInstant(log);
+        if (!instant) return [id, null];
+        const event = indexedEvent(log, id);
+        if (event.status === "in_use") openedAt ??= instant;
+        else if (openedAt) {
+          clips.push({ openedAt, closedAt: instant });
+          openedAt = null;
+        }
+      }
+      if (openedAt) clips.push({ openedAt, closedAt: null });
+      const newest = today.docs[0]?.data();
+      const lastClosedAt = indexedEvent(newest, id)?.status === "available" ? recordedInstant(newest) : null;
+      return [id, { intervals: clips, lastClosedAt }];
+    } catch {
+      return [id, null];
+    }
+  }));
+  return { date, rooms: Object.fromEntries(roomHistory) };
+}
+
 export function projectIndexedResourceStatus(latest, lastConditions, equipment) {
   const roomStatus = fill(RESOURCE_ROOM_IDS, "available");
   const roomOpenedAt = {};

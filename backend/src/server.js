@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import morgan from "morgan";
+import { FieldValue } from "firebase-admin/firestore";
 import { env } from "./config/env.js";
 import { connectDb } from "./db/mongoose.js";
 import { authRouter } from "./routes/auth.js";
@@ -11,13 +12,22 @@ import { statsRouter } from "./routes/stats.js";
 import { exportRouter } from "./routes/export.js";
 import { notifyRouter } from "./routes/notify.js";
 import { createResourceStatusRouter } from "./routes/resourceStatus.js";
-import { initFirebase } from "./services/fcm.js";
+import { initFirebase, sendToTokens } from "./services/fcm.js";
+import { createDirectNotification } from "./services/directNotification.js";
 import { mountProductionCalendar } from "./calendar-runtime/backend/src/calendar/production.js";
 
 const app = express();
 
 app.use(helmet());
 app.use("/api/resource-status", createResourceStatusRouter(initFirebase));
+const directOrigins = ["https://labboy-workload-app.web.app", "https://labboy-workload-app.firebaseapp.com", env.clientOrigin].filter(Boolean);
+const directCors = cors({ origin: directOrigins, methods: ["POST", "OPTIONS"], allowedHeaders: ["Authorization", "Content-Type"] });
+app.options("/api/notify/direct", directCors);
+app.post("/api/notify/direct", directCors, express.json({ limit: "8kb" }), createDirectNotification({
+  getFirebase: initFirebase, sendToTokens,
+  timestamp: () => FieldValue.serverTimestamp(),
+  pushEnabled: () => process.env.ENABLE_DIRECT_NOTIFICATION_PUSH === "true",
+}));
 mountProductionCalendar(app, { getFirebase: initFirebase, log: event => console.log(JSON.stringify(event)) });
 // Allow multiple frontend ports for development
 const allowedOrigins = [
