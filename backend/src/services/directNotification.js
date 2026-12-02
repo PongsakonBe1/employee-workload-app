@@ -78,6 +78,7 @@ function createOperatorNotification({ getFirebase, sendToTokens, timestamp, push
     let failedCount = result.failedCount ?? 0;
     if (result.tokens?.length) {
       push = "unknown";
+      let expiredToken;
       try {
         for (let index = 0; index < result.tokens.length; index += 500) {
           const batch = result.tokens.slice(index, index + 500);
@@ -86,13 +87,27 @@ function createOperatorNotification({ getFirebase, sendToTokens, timestamp, push
             : await sendToTokens(batch, "ข้อความใหม่จาก labboy", "เปิดแอปเพื่ออ่านข้อความ", { type: "direct", tag: "direct-" + key, url: result.url || "/" });
           acceptedCount += delivery.successCount ?? 0;
           failedCount += delivery.failureCount ?? 0;
+          const failure = delivery.responses?.[0];
+          if (!group && failure?.success === false && failure.error?.code === "messaging/registration-token-not-registered") {
+            expiredToken = batch[0];
+          }
         }
-        push = acceptedCount ? failedCount ? "partial" : "accepted" : "failed";
+        push = expiredToken ? "registration_expired" : acceptedCount ? failedCount ? "partial" : "accepted" : "failed";
       } catch {
         // A timeout can occur after the push provider has accepted the message.
       }
-      try { await receipt.update(group ? { push, acceptedCount, failedCount } : { push }); }
-      catch { push = "unknown"; }
+      try {
+        if (expiredToken) {
+          const recipient = users.doc(draft.recipientId);
+          await db.runTransaction(async tx => {
+            const profile = (await tx.get(recipient)).data();
+            if (notificationToken(profile) === expiredToken) tx.update(recipient, { fcmToken: null });
+            tx.update(receipt, { push });
+          });
+        } else {
+          await receipt.update(group ? { push, acceptedCount, failedCount } : { push });
+        }
+      } catch { push = "unknown"; }
     }
 
     return res.json({

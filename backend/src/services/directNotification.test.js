@@ -26,6 +26,9 @@ function setup(role = "admin", options = {}) {
         if (saved.has(ref.path)) throw Error("Unexpected duplicate");
         saved.set(ref.path, value);
       },
+      update(ref, fields) {
+        saved.set(ref.path, { ...saved.get(ref.path), ...fields });
+      },
     }),
   };
   const getFirebase = () => ({
@@ -49,7 +52,9 @@ function setup(role = "admin", options = {}) {
     return result;
   }
   const notifications = () => [...saved].flatMap(([path, value]) => path.startsWith("notifications/") ? [value] : []);
-  return { sendToTokens, submit, notifications };
+  const profile = () => saved.get("users/selected");
+  const replaceToken = token => saved.set("users/selected", { ...profile(), fcmToken: token });
+  return { sendToTokens, submit, notifications, profile, replaceToken };
 }
 
 describe("direct operator notifications", () => {
@@ -93,6 +98,34 @@ describe("direct operator notifications", () => {
     expect(await qa.submit()).toMatchObject({ inApp: true, push: "unknown" });
     expect(await qa.submit()).toMatchObject({ inApp: true, push: "unknown", repeated: true });
     expect(qa.sendToTokens).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])("clears only the rejected token and replays the result (replacement in flight: %s)", async renewed => {
+    const qa = setup();
+    qa.sendToTokens.mockImplementationOnce(async () => {
+      if (renewed) qa.replaceToken("synthetic-renewed-device");
+      return { successCount: 0, failureCount: 1,
+        responses: [{ success: false, error: { code: "messaging/registration-token-not-registered" } }] };
+    });
+
+    expect(await qa.submit()).toMatchObject({ inApp: true, push: "registration_expired" });
+    expect(await qa.submit()).toMatchObject({ push: "registration_expired", repeated: true });
+    expect(qa.profile()).toMatchObject({ active: true, fcmToken: renewed ? "synthetic-renewed-device" : null });
+    expect(qa.notifications()).toHaveLength(1);
+    expect(qa.sendToTokens).toHaveBeenCalledTimes(1);
+
+    const next = await qa.submit({ requestId: "538ad040-c6d5-4152-be92-2e58a45bcc7c" });
+    expect(next.push).toBe(renewed ? "accepted" : "not_enabled");
+    if (renewed) expect(qa.sendToTokens.mock.lastCall[0]).toEqual(["synthetic-renewed-device"]);
+    else expect(qa.sendToTokens).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains a token after a temporary provider failure", async () => {
+    const qa = setup();
+    qa.sendToTokens.mockResolvedValueOnce({ successCount: 0, failureCount: 1,
+      responses: [{ success: false, error: { code: "messaging/server-unavailable" } }] });
+    expect(await qa.submit()).toMatchObject({ inApp: true, push: "failed" });
+    expect(qa.profile().fcmToken).toBe("synthetic-selected-device");
   });
 });
 
