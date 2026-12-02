@@ -25,6 +25,7 @@ import {
 import { isReminderTime, reminderClock, shiftRecipientIds, shiftReminderSlot } from "../services/reminderSchedule.js";
 import { getPushPublicHoliday } from "../services/pushPublicHolidays.js";
 import { runOperationalReminders } from "../services/operationalReminders.js";
+import { notificationAudiences } from "../services/notificationAudience.js";
 
 const router = Router();
 
@@ -69,30 +70,35 @@ router.post("/broadcast", async (req, res) => {
 
     const idToken = authHeader.split("Bearer ")[1];
     const admin = (await import("firebase-admin")).default;
-    const decodedToken = await admin.auth().verifyIdToken(idToken);
+    let decodedToken;
+    try { decodedToken = await admin.auth().verifyIdToken(idToken, true); }
+    catch { return res.sendStatus(401); }
     
     // ดึง role จาก Firestore users collection
     const userDoc = await admin.firestore().collection("users").doc(decodedToken.uid).get();
-    const userRole = userDoc.exists ? userDoc.data().role : null;
+    const sender = userDoc.data();
     
-    if (userRole !== "superadmin") {
+    if (sender?.active !== true || sender.role !== "superadmin" || decodedToken.email_verified !== true ||
+        !decodedToken.email || sender.email !== decodedToken.email) {
       return res.status(403).json({
         success: false,
         message: "Forbidden - Superadmin role required",
       });
     }
 
-    const { title, body, data = {} } = req.body;
+    const { title, body, data } = req.body ?? {};
+    const target = data?.target ?? "all";
 
-    if (!title || !body) {
+    if (typeof title !== "string" || !title.trim() || title.length > 80 ||
+        typeof body !== "string" || !body.trim() || body.length > 500 || !notificationAudiences.includes(target)) {
       return res.status(400).json({
         success: false,
-        message: "Missing required fields: title, body",
+        message: "Invalid title, body or target",
       });
     }
 
     // ดึง tokens ทั้งหมด
-    const tokens = await getAllFCMTokens();
+    const tokens = await getAllFCMTokens(target);
 
     if (tokens.length === 0) {
       return res.status(200).json({
@@ -103,7 +109,7 @@ router.post("/broadcast", async (req, res) => {
     }
 
     // ส่ง notification
-    const response = await sendToTokens(tokens, title, body, data);
+    const response = await sendToTokens(tokens, title, body, { target });
 
     return res.status(200).json({
       success: true,
@@ -116,7 +122,6 @@ router.post("/broadcast", async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Failed to send broadcast",
-      error: error.message,
     });
   }
 });

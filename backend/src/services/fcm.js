@@ -10,6 +10,7 @@ import admin from "firebase-admin";
 import { env } from "../config/env.js";
 import { pushMessageData } from "./pushMessage.js";
 import { readPushReminderSettings } from "./reminderSchedule.js";
+import { matchesNotificationGroup, notificationToken } from "./notificationAudience.js";
 
 let firebaseApp = null;
 let firestoreDb = null;
@@ -106,7 +107,7 @@ export async function sendToTokens(tokens, title, body, data = {}) {
  * ดึง FCM tokens ทั้งหมดจาก users collection
  * @returns {Promise<string[]>} Array ของ tokens ที่ไม่ null/empty
  */
-export async function getAllFCMTokens() {
+export async function getAllFCMTokens(audience = "all") {
   initFirebase();
 
   try {
@@ -118,13 +119,11 @@ export async function getAllFCMTokens() {
     const tokens = [];
     usersSnapshot.forEach((doc) => {
       const data = doc.data();
-      if (data.fcmToken && data.fcmToken.trim() !== "") {
-        tokens.push(data.fcmToken);
-      }
+      if (matchesNotificationGroup(data, audience) && notificationToken(data)) tokens.push(notificationToken(data));
     });
 
     console.log(`📱 Found ${tokens.length} FCM tokens`);
-    return tokens;
+    return [...new Set(tokens)];
   } catch (error) {
     console.error("❌ Failed to get FCM tokens:", error.message);
     throw error;

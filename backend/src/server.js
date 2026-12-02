@@ -13,21 +13,26 @@ import { exportRouter } from "./routes/export.js";
 import { notifyRouter } from "./routes/notify.js";
 import { createResourceStatusRouter } from "./routes/resourceStatus.js";
 import { initFirebase, sendToTokens } from "./services/fcm.js";
-import { createDirectNotification } from "./services/directNotification.js";
+import { createDirectNotification, createGroupNotification } from "./services/directNotification.js";
 import { mountProductionCalendar } from "./calendar-runtime/backend/src/calendar/production.js";
 
 const app = express();
 
 app.use(helmet());
 app.use("/api/resource-status", createResourceStatusRouter(initFirebase));
-const directOrigins = ["https://labboy-workload-app.web.app", "https://labboy-workload-app.firebaseapp.com", env.clientOrigin].filter(Boolean);
-const directCors = cors({ origin: directOrigins, methods: ["POST", "OPTIONS"], allowedHeaders: ["Authorization", "Content-Type"] });
-app.options("/api/notify/direct", directCors);
-app.post("/api/notify/direct", directCors, express.json({ limit: "8kb" }), createDirectNotification({
+const composerOrigins = ["https://labboy-workload-app.web.app", "https://labboy-workload-app.firebaseapp.com", env.clientOrigin].filter(Boolean);
+const composerCors = cors({ origin: composerOrigins, methods: ["GET", "POST", "OPTIONS"], allowedHeaders: ["Authorization", "Content-Type"] });
+const composerOptions = {
   getFirebase: initFirebase, sendToTokens,
   timestamp: () => FieldValue.serverTimestamp(),
   pushEnabled: () => process.env.ENABLE_DIRECT_NOTIFICATION_PUSH === "true",
-}));
+};
+app.options(["/api/notify/direct", "/api/notify/group", "/api/notify/capabilities"], composerCors);
+app.post("/api/notify/direct", composerCors, express.json({ limit: "8kb" }), createDirectNotification(composerOptions));
+app.post("/api/notify/group", composerCors, express.json({ limit: "8kb" }), createGroupNotification(composerOptions));
+app.get("/api/notify/capabilities", composerCors, (_req, res) => {
+  res.set("Cache-Control", "no-store").json({ directPush: composerOptions.pushEnabled() });
+});
 mountProductionCalendar(app, { getFirebase: initFirebase, log: event => console.log(JSON.stringify(event)) });
 // Allow multiple frontend ports for development
 const allowedOrigins = [

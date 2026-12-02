@@ -1,23 +1,27 @@
 import { describe, expect, it, vi } from "vitest";
-import { createDirectNotification } from "./directNotification.js";
+import { createDirectNotification, createGroupNotification } from "./directNotification.js";
 
 function setup(role = "admin", options = {}) {
   const users = new Map([
     ["sender", { role, active: options.senderActive ?? true, email: "operator@example.test" }],
     ["selected", { role: "staff", active: options.targetActive ?? true, fcmToken: options.token ?? "synthetic-selected-device" }],
     ["other", { role: "staff", active: true, fcmToken: "synthetic-unrelated-device" }],
+    ["other-admin", { role: "admin", active: true, fcmToken: "synthetic-admin-device" }],
+    ["inactive", { role: "staff", active: false, fcmToken: "synthetic-inactive-device" }],
   ]);
   const saved = new Map([...users].map(([id, profile]) => ["users/" + id, profile]));
   const sendToTokens = vi.fn().mockResolvedValue({ successCount: 1, failureCount: 0 });
   const firestore = {
     collection(name) {
-      return { doc(id) {
+      return { where: () => ({ group: name }), doc(id) {
         const path = name + "/" + id;
         return { path, update: async fields => saved.set(path, { ...saved.get(path), ...fields }) };
       } };
     },
     runTransaction: callback => callback({
-      get: async ref => ({ data: () => saved.get(ref.path) }),
+      get: async ref => ref.group === "users"
+        ? { docs: [...users.values()].map(profile => ({ data: () => profile })) }
+        : { data: () => saved.get(ref.path) },
       create(ref, value) {
         if (saved.has(ref.path)) throw Error("Unexpected duplicate");
         saved.set(ref.path, value);
@@ -28,13 +32,15 @@ function setup(role = "admin", options = {}) {
     firestore: () => firestore,
     auth: () => ({ verifyIdToken: async () => ({ uid: "sender", email: "operator@example.test", email_verified: true }) }),
   });
-  const send = createDirectNotification({ getFirebase, sendToTokens, timestamp: () => "synthetic-time", pushEnabled: () => options.pushEnabled ?? true });
+  const service = options.group ? createGroupNotification : createDirectNotification;
+  const send = service({ getFirebase, sendToTokens, timestamp: () => "synthetic-time", pushEnabled: () => options.pushEnabled ?? true });
 
   async function submit(changes = {}, authorization = "Bearer synthetic-id-token") {
     const result = {};
     const request = {
       get: () => authorization,
-      body: { requestId: "653c6592-b083-42d1-a6a3-280597af8908", recipientId: "selected", kind: "quick-log", title: "Test title", message: "Test message", push: true, ...changes },
+      body: { requestId: "653c6592-b083-42d1-a6a3-280597af8908", recipientId: "selected", audience: "staff", inApp: true,
+        kind: "quick-log", title: "Test title", message: "Test message", push: true, ...changes },
     };
     await send(request, {
       set() {}, json: value => { Object.assign(result, { status: 200, ...value }); },
@@ -87,5 +93,39 @@ describe("direct operator notifications", () => {
     expect(await qa.submit()).toMatchObject({ inApp: true, push: "unknown" });
     expect(await qa.submit()).toMatchObject({ inApp: true, push: "unknown", repeated: true });
     expect(qa.sendToTokens).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("group operator notifications", () => {
+  it.each(["admin", "staff"])("does not allow %s to send to any group", async role => {
+    const qa = setup(role, { group: true });
+    expect(await qa.submit()).toEqual({ status: 403 });
+    expect(qa.notifications()).toEqual([]);
+    expect(qa.sendToTokens).not.toHaveBeenCalled();
+  });
+
+  it("selects only active Staff tokens, writes one group entry and reuses the result when retried", async () => {
+    const qa = setup("superadmin", { group: true, pushEnabled: false });
+    qa.sendToTokens.mockResolvedValue({ successCount: 2, failureCount: 0 });
+    expect(await qa.submit()).toEqual({ status: 200, inApp: true, push: "accepted", repeated: false, recipientCount: 2, acceptedCount: 2, failedCount: 0 });
+    expect(await qa.submit()).toMatchObject({ repeated: true, recipientCount: 2, acceptedCount: 2 });
+    expect(await qa.submit({ audience: "all" })).toEqual({ status: 409 });
+    expect(qa.notifications()).toMatchObject([{ userId: "staff", type: "broadcast" }]);
+    expect(qa.sendToTokens).toHaveBeenCalledExactlyOnceWith(["synthetic-selected-device", "synthetic-unrelated-device"],
+      "Test title", "Test message", expect.objectContaining({ type: "announcement" }));
+  });
+
+  it("allows Push-only for the admin group and leaves the bell unchanged", async () => {
+    const qa = setup("superadmin", { group: true });
+    expect(await qa.submit({ inApp: false, audience: "admin" })).toMatchObject({ inApp: false, push: "accepted", recipientCount: 2 });
+    expect(qa.notifications()).toHaveLength(0);
+    expect(qa.sendToTokens.mock.calls[0][0]).toEqual(["synthetic-admin-device"]);
+  });
+
+  it("rejects an unknown audience and a draft with both channels off", async () => {
+    const qa = setup("superadmin", { group: true });
+    expect(await qa.submit({ audience: "unknown" })).toEqual({ status: 400 });
+    expect(await qa.submit({ inApp: false, push: false })).toEqual({ status: 400 });
+    expect(qa.sendToTokens).not.toHaveBeenCalled();
   });
 });
