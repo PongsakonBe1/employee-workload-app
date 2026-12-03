@@ -13,6 +13,7 @@ import { exportRouter } from "./routes/export.js";
 import { notifyRouter } from "./routes/notify.js";
 import { createResourceStatusRouter } from "./routes/resourceStatus.js";
 import { initFirebase, sendToTokens } from "./services/fcm.js";
+import { createQuickLogPublisher } from "./services/publishQuickLog.js";
 import { createDirectNotification, createGroupNotification } from "./services/directNotification.js";
 import { mountProductionCalendar } from "./calendar-runtime/backend/src/calendar/production.js";
 
@@ -27,7 +28,8 @@ const composerOptions = {
   timestamp: () => FieldValue.serverTimestamp(),
   pushEnabled: () => process.env.ENABLE_DIRECT_NOTIFICATION_PUSH === "true",
 };
-app.options(["/api/notify/direct", "/api/notify/group", "/api/notify/capabilities"], composerCors);
+app.options(["/api/notify/templates", "/api/notify/direct", "/api/notify/group", "/api/notify/capabilities"], composerCors);
+app.post("/api/notify/templates", composerCors, express.json({ limit: "64kb" }), createQuickLogPublisher(composerOptions));
 app.post("/api/notify/direct", composerCors, express.json({ limit: "8kb" }), createDirectNotification(composerOptions));
 app.post("/api/notify/group", composerCors, express.json({ limit: "8kb" }), createGroupNotification(composerOptions));
 app.get("/api/notify/capabilities", composerCors, (_req, res) => {

@@ -6,13 +6,15 @@ const destinationFor = role => role === "staff" ? "/worklogs/new" : "/admin/reco
 const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 function parseDraft(value, group) {
-  const { requestId, recipientId, audience, kind, inApp, push, title, message } = value ?? {};
+  const { requestId, recipientId, audience, kind, inApp, push, title, message, templateId } = value ?? {};
   if (typeof requestId !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(requestId) ||
       !kinds.includes(kind) || typeof push !== "boolean" ||
       typeof title !== "string" || !title.trim() || title.trim().length > 80 ||
       typeof message !== "string" || !message.trim() || message.trim().length > 500) return null;
+  if (templateId !== undefined && (!group || kind !== "quick-log" || audience !== "all" || inApp !== false || !push ||
+      typeof templateId !== "string" || !/^[a-f0-9]{64}$/.test(templateId))) return null;
   if (group) return notificationAudiences.includes(audience) && typeof inApp === "boolean" && (inApp || push)
-    ? { requestId, audience, kind, inApp, push, title: title.trim(), message: message.trim() } : null;
+    ? { requestId, audience, kind, inApp, push, ...(templateId ? { templateId } : {}), title: title.trim(), message: message.trim() } : null;
   if (typeof recipientId !== "string" || !recipientId || recipientId.length > 128 ||
       recipientId.includes("/") || [".", "..", "all", ...notificationRoles].includes(recipientId)) return null;
   return { requestId, recipientId, kind, push, title: title.trim(), message: message.trim() };
@@ -48,14 +50,20 @@ function createOperatorNotification({ getFirebase, sendToTokens, timestamp, push
         const saved = (await tx.get(receipt)).data();
         const digest = hash(draft);
         if (saved) return saved.digest === digest ? { ...saved, replay: true } : { error: 409 };
+        const template = draft.templateId
+          ? (await tx.get(db.collection("globalTemplates").doc(draft.templateId))).data() : null;
+        if (draft.templateId && (!template?.publishedAt || template.isActive !== true)) return { error: 404 };
+
         const targets = group
           ? (await tx.get(users.where("active", "==", true))).docs.map(doc => doc.data())
-            .filter(profile => matchesNotificationGroup(profile, draft.audience))
+            .filter(profile => matchesNotificationGroup(profile, draft.audience) &&
+              (!template?.department || profile.department === template.department))
           : [(await tx.get(users.doc(draft.recipientId))).data()].filter(profile => matchesNotificationGroup(profile, "all"));
         if (!targets.length) return { error: 422 };
         const tokens = draft.push ? [...new Set(targets.map(notificationToken).filter(Boolean))] : [];
         const push = !draft.push ? "not_requested" : !group && !pushEnabled() ? "disabled" : tokens.length ? "sending" : "not_enabled";
-        const url = !group && draft.kind === "quick-log" ? destinationFor(targets[0].role) : null;
+        const url = draft.templateId ? "/worklogs/new?quickLog=" + draft.templateId
+          : !group && draft.kind === "quick-log" ? destinationFor(targets[0].role) : null;
         const inApp = !group || draft.inApp;
         const type = group ? "broadcast" : "direct";
         if (inApp) tx.create(db.collection("notifications").doc(type + "-" + key), {
@@ -83,7 +91,9 @@ function createOperatorNotification({ getFirebase, sendToTokens, timestamp, push
         for (let index = 0; index < result.tokens.length; index += 500) {
           const batch = result.tokens.slice(index, index + 500);
           const delivery = group
-            ? await sendToTokens(batch, draft.title, draft.message, { type: "announcement", tag: "broadcast-" + key })
+            ? await sendToTokens(batch, draft.title, draft.message, {
+              type: result.url ? "direct" : "announcement", tag: "broadcast-" + key, ...(result.url ? { url: result.url } : {}),
+            })
             : await sendToTokens(batch, "ข้อความใหม่จาก labboy", "เปิดแอปเพื่ออ่านข้อความ", { type: "direct", tag: "direct-" + key, url: result.url || "/" });
           acceptedCount += delivery.successCount ?? 0;
           failedCount += delivery.failureCount ?? 0;

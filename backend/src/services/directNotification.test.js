@@ -1,13 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import { createDirectNotification, createGroupNotification } from "./directNotification.js";
+import { createQuickLogPublisher } from "./publishQuickLog.js";
 
 function setup(role = "admin", options = {}) {
   const users = new Map([
     ["sender", { role, active: options.senderActive ?? true, email: "operator@example.test" }],
-    ["selected", { role: "staff", active: options.targetActive ?? true, fcmToken: options.token ?? "synthetic-selected-device" }],
+    ["selected", { role: "staff", department: "QA Services", active: options.targetActive ?? true, fcmToken: options.token ?? "synthetic-selected-device" }],
     ["other", { role: "staff", active: true, fcmToken: "synthetic-unrelated-device" }],
     ["other-admin", { role: "admin", active: true, fcmToken: "synthetic-admin-device" }],
-    ["inactive", { role: "staff", active: false, fcmToken: "synthetic-inactive-device" }],
+    ["inactive", { role: "staff", department: "QA Services", active: false, fcmToken: "synthetic-inactive-device" }],
   ]);
   const saved = new Map([...users].map(([id, profile]) => ["users/" + id, profile]));
   const sendToTokens = vi.fn().mockResolvedValue({ successCount: 1, failureCount: 0 });
@@ -54,7 +55,25 @@ function setup(role = "admin", options = {}) {
   const notifications = () => [...saved].flatMap(([path, value]) => path.startsWith("notifications/") ? [value] : []);
   const profile = () => saved.get("users/selected");
   const replaceToken = token => saved.set("users/selected", { ...profile(), fcmToken: token });
-  return { sendToTokens, submit, notifications, profile, replaceToken };
+  const publishQuickLog = createQuickLogPublisher({ getFirebase, timestamp: () => "synthetic-time" });
+  async function publish(changes = {}) {
+    const result = {};
+    const template = {
+      name: "Synthetic QA Quick Log", minorTask: "Gmail", mainDuty: "QA", dutyGroup: "main", comment: "",
+      department: "QA Services", isSmart: false, requireRecipient: true, requireComment: false, requireCheckbox: true,
+      isCombo: true, comboItems: [{ name: "QA service", minorTask: "Gmail", mainDuty: "QA", comment: "" }], ...changes,
+    };
+    await publishQuickLog({ get: () => "Bearer synthetic-id-token",
+      body: { requestId: "e89d73cd-fdaa-4779-8062-c21bea661dfb", template } }, {
+      set() {},
+      status(status) { result.status = status; return this; },
+      json(data) { Object.assign(result, data); },
+      sendStatus(status) { result.status = status; },
+    });
+    return result;
+  }
+  const editTemplate = (id, fields) => saved.set("globalTemplates/" + id, { ...saved.get("globalTemplates/" + id), ...fields });
+  return { sendToTokens, submit, notifications, profile, replaceToken, publish, editTemplate };
 }
 
 describe("direct operator notifications", () => {
@@ -160,5 +179,49 @@ describe("group operator notifications", () => {
     expect(await qa.submit({ audience: "unknown" })).toEqual({ status: 400 });
     expect(await qa.submit({ inApp: false, push: false })).toEqual({ status: 400 });
     expect(qa.sendToTokens).not.toHaveBeenCalled();
+  });
+});
+
+describe("Quick Log publication", () => {
+  it("creates one Combo notice, keeps its audience, and replays the original result", async () => {
+    const qa = setup("admin");
+    const original = await qa.publish();
+    expect(original).toMatchObject({ status: 201, templateId: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    expect(await qa.publish()).toEqual({ ...original, status: 200 });
+    expect(await qa.publish({ name: "New payload" })).toEqual({ status: 409 });
+    qa.editTemplate(original.templateId, { name: "Renamed" });
+    expect(qa.notifications()).toMatchObject([{ userId: "department:QA Services", templateId: original.templateId,
+      title: "Quick Log ใหม่ · Synthetic QA Quick Log" }]);
+    expect(qa.sendToTokens).not.toHaveBeenCalled();
+  });
+
+  it.each([["staff", true], ["admin", false]])("blocks unapproved publication by %s (active: %s)", async (role, senderActive) => {
+    const qa = setup(role, { senderActive });
+    expect(await qa.publish()).toEqual({ status: 403 });
+    expect(qa.notifications()).toHaveLength(0);
+  });
+
+  it("allows only scoped Push, with no additional bell entry, and stops when the template is inactive", async () => {
+    const qa = setup("superadmin", { group: true });
+    const { templateId } = await qa.publish();
+    const draft = { templateId, audience: "all", inApp: false };
+    expect(await qa.submit({ ...draft, inApp: true })).toEqual({ status: 400 });
+    expect(await qa.submit(draft)).toMatchObject({ status: 200, recipientCount: 1, inApp: false, push: "accepted" });
+    expect(await qa.submit(draft)).toMatchObject({ repeated: true });
+    expect(qa.sendToTokens).toHaveBeenCalledExactlyOnceWith(["synthetic-selected-device"], expect.any(String), expect.any(String),
+      expect.objectContaining({ type: "direct", url: "/worklogs/new?quickLog=" + templateId }));
+    qa.editTemplate(templateId, { isActive: false });
+    expect(await qa.submit({ ...draft, requestId: crypto.randomUUID() })).toEqual({ status: 404 });
+    expect(qa.notifications()).toHaveLength(1);
+  });
+
+  it("retries a known Push failure without creating another announcement", async () => {
+    const qa = setup("superadmin", { group: true });
+    const { templateId } = await qa.publish({ department: null, isCombo: false, comboItems: [] });
+    const draft = { templateId, audience: "all", inApp: false };
+    qa.sendToTokens.mockResolvedValueOnce({ successCount: 0, failureCount: 1 });
+    expect((await qa.submit(draft)).push).toBe("failed");
+    expect((await qa.submit({ ...draft, requestId: crypto.randomUUID() })).push).toBe("accepted");
+    expect(qa.notifications()).toHaveLength(1);
   });
 });
