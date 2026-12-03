@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addDlPreviewPerson, dlDate, dlNameKey, dlTableGeometry, parseDlTimeCell, planDlImport } from "./dlImageImport";
+import { addDlPreviewPerson, dlDate, dlNameKey, dlTableGeometry, dlTableGeometries, parseDlTimeCell, planDlImport } from "./dlImageImport";
 const people=[{id:"a"},{id:"b"},{id:"c"}],mapping={alpha:"a",beta:"b",gamma:"c"};
 const options={people,mapping,participants:75,semester:"2/2569"},empty={rules:[],events:[]};
 const row=(id="one",patch={})=>({id,selected:true,date:"2026-11-03",start:"09:00",end:"10:30",proctorKeys:["alpha","beta","gamma"],...patch});
@@ -25,6 +25,7 @@ describe("DL image date and cell parsing",()=>{
 });
 describe("DL import transaction planning",()=>{
  it("plans distinct rounds with 75 per round, two rooms and explicit mapped identities",()=>{const r=planDlImport([row(),row("two",{start:"17:00",end:"18:30"})],options,empty);expect(r.issues).toEqual([]);expect(r.events).toHaveLength(2);expect(r.events[0]).toMatchObject({participants:75,rooms:["406","407"],proctors:["a","b","c"],kind:"dl",repeat:"none"});});
+ it("plans exactly two reviewed proctors from a two-column image",()=>{const result=planDlImport([row("one",{proctorKeys:["alpha","beta"]})],options,empty);expect(result.issues).toEqual([]);expect(result.events[0].proctors).toEqual(["a","b"]);});
  it("uses the existing 40-person room threshold",()=>{expect(planDlImport([row()],{...options,participants:40},empty).events[0].rooms).toEqual(["406"]);expect(planDlImport([row()],{...options,participants:41},empty).events[0].rooms).toEqual(["406","407"]);});
  it("requires all recognized assignments to be reviewed",()=>{const r=planDlImport([row()],{...options,mapping:{alpha:"a"}},empty);expect(r.events).toEqual([]);expect(r.issues[0]).toMatchObject({field:"proctors",id:"one"});});
  it("permits explicit per-round corrections and an explicitly empty source slot",()=>{const r=planDlImport([row("one",{manualProctors:["a","b","none"]})],{...options,mapping:{}},empty);expect(r.events[0].proctors).toEqual(["a","b"]);});
@@ -40,8 +41,61 @@ describe("DL import transaction planning",()=>{
  it("bounds the import batch size",()=>{expect(planDlImport(Array.from({length:101},(_,i)=>row(String(i))),options,empty).events).toEqual([]);});
 });
 describe("ruled DL table detection",()=>{
- function image(columns=[10,80,130,180,230]){const width=240,height=160,data=new Uint8ClampedArray(width*height*4).fill(255),black=(x,y)=>{const i=(y*width+x)*4;data[i]=data[i+1]=data[i+2]=0;};for(const y of [30,50,90,130])for(let x=10;x<=230;x++)black(x,y);for(const x of columns)for(let y=50;y<=130;y++)black(x,y);return {width,height,data};}
+ function image({columns=[10,80,130,180,230],second=false,secondColumns=columns,divider=0}={}){
+  const width=240,height=240,data=new Uint8ClampedArray(width*height*4).fill(255);
+  const line=(x,y,shade=0)=>{const i=(y*width+x)*4;data[i]=data[i+1]=data[i+2]=shade;};
+  for(const y of [30,50,90,130,...(second?[165,205]:[])])for(let x=10;x<=230;x++)line(x,y,y===90?divider:0);
+  for(const x of columns){
+   for(let y=x===10||x===230||x===80?30:50;y<=130;y++)line(x,y);
+  }
+  if(second)for(const x of secondColumns)for(let y=165;y<=205;y++)line(x,y);
+  return {width,height,data};
+ }
  it("separates a merged header and three proctor cells per body row",()=>{const g=dlTableGeometry(image());expect(g.columns).toEqual([10,80,130,180,230]);expect(g.rows).toEqual([{top:50,bottom:90},{top:90,bottom:130}]);});
- it("rejects a missing proctor column rather than guessing assignments",()=>{expect(()=>dlTableGeometry(image([10,80,130,230]))).toThrow();});
+ it("accepts two proctor columns and preserves a faint gray row boundary",()=>{const g=dlTableGeometry(image({columns:[10,80,150,230],divider:155}));expect(g.columns).toEqual([10,80,150,230]);expect(g.rows).toEqual([{top:50,bottom:90},{top:90,bottom:130}]);});
+ it("separates a headerless staff row under a student table with the same column bounds",()=>{const source=image({columns:[10,80,150,230],second:true});const tables=dlTableGeometries(source);expect(tables.map(t=>t.rows)).toEqual([[{top:50,bottom:90},{top:90,bottom:130}],[{top:165,bottom:205}]]);expect(()=>dlTableGeometry(source)).toThrow("พบหลายตาราง");});
+ it("keeps the two student slots and three staff slots in separate sections",()=>{
+  const columns=[10,80,150,230],secondColumns=[10,80,130,180,230];
+  const tables=dlTableGeometries(image({columns,second:true,secondColumns}));
+  expect(tables.map(table=>[table.columns,table.rows])).toEqual([
+   [columns,[{top:50,bottom:90},{top:90,bottom:130}]],
+   [secondColumns,[{top:165,bottom:205}]],
+  ]);
+ });
+ function headerlessImage(rowLines,{splitStart=rowLines[0],columns=[20,220,350,460]}={}){
+  const width=480,height=260,data=new Uint8ClampedArray(width*height*4).fill(255);
+  const line=(x,y)=>data.fill(0,(y*width+x)*4,(y*width+x)*4+3);
+  for(const y of rowLines)for(let x=columns[0];x<=columns.at(-1);x++)line(x,y);
+  for(const x of columns)for(let y=x===columns.at(-2)?splitStart:rowLines[0];y<=rowLines.at(-1);y++)line(x,y);
+  return {width,height,data};
+ }
+ it.each([
+  [[32,82,132]],
+  [[32,82,132,182]],
+  [[32,64,114,164]],
+  [[32,112,152,192]],
+  [[32,42,92,142]],
+ ])("keeps every row in a headerless two-proctor grid at %j", rowLines=>{
+  const geometry=dlTableGeometry(headerlessImage(rowLines));
+  expect(geometry.columns).toEqual([20,220,350,460]);
+  expect(geometry.rows).toEqual(rowLines.slice(0,-1).map((top,index)=>({top,bottom:rowLines[index+1]})));
+  expect(geometry.reviewFirstRow).toBe(true);
+ });
+ it("keeps the first row for review when a partial divider makes the grid ambiguous",()=>{
+  const geometry=dlTableGeometry(headerlessImage([32,112,152,192],{splitStart:62}));
+  expect(geometry.columns).toEqual([20,220,350,460]);
+  expect(geometry.rows[0]).toEqual({top:32,bottom:112});
+  expect(geometry.rows).toHaveLength(3);
+  expect(geometry.reviewFirstRow).toBe(true);
+ });
+ it("retains a visible first row and all three slots when one divider starts in the second row",()=>{
+  const columns=[20,220,300,380,460];
+  const geometry=dlTableGeometry(headerlessImage([32,112,152,192],{splitStart:112,columns}));
+  expect(geometry.columns).toEqual(columns);
+  expect(geometry.rows[0]).toEqual({top:32,bottom:112});
+  expect(geometry.rows).toHaveLength(3);
+  expect(geometry.reviewFirstRow).toBe(true);
+ });
+ it("rejects one proctor column instead of guessing",()=>{expect(()=>dlTableGeometry(image({columns:[10,80,230]}))).toThrow();});
  it("rejects blank images and invalid buffer dimensions",()=>{const blank=image();blank.data.fill(255);expect(()=>dlTableGeometry(blank)).toThrow();expect(()=>dlTableGeometry({width:100,height:100,data:[]})).toThrow();});
 });

@@ -11,6 +11,7 @@ export default function DlImageImport({data,dataset,datasetLabel,canEdit,glassMo
  const [confirmed,setConfirmed]=useState(false),[dayFilter,setDayFilter]=useState("all"),[focus,setFocus]=useState(null);
  const [nameDrafts,setNameDrafts]=useState({}),[nameErrors,setNameErrors]=useState({});
  const [examType,setExamType]=useState("");
+ const [tableChoices,setTableChoices]=useState([]),[tableIndex,setTableIndex]=useState("");
  const request=useRef(null),form=useRef(null),errorRef=useRef(null),serial=useRef(0);
  useEffect(()=>()=>request.current?.abort(),[]);
  useEffect(()=>{if(!file){setPreview("");return;}const url=URL.createObjectURL(file);setPreview(url);return()=>URL.revokeObjectURL(url);},[file]);
@@ -20,14 +21,20 @@ export default function DlImageImport({data,dataset,datasetLabel,canEdit,glassMo
  const existingLabel=datasetLabel||(dataset==="sample"?"ชุดตัวอย่าง":"พื้นที่ทดลองนำเข้า");
  const plan=result?planDlImport(result.rows,options,data):{events:[],issues:[],selected:0};
  async function choose(next){
-  request.current?.abort();const controller=new AbortController();request.current=controller;setBusy(true);setFile(null);setError("");setResult(null);setMapping({});setNameDrafts({});setNameErrors({});setConfirmed(false);setDayFilter("all");
+  request.current?.abort();const controller=new AbortController();request.current=controller;setBusy(true);setFile(null);setTableChoices([]);setTableIndex("");setError("");setResult(null);setMapping({});setNameDrafts({});setNameErrors({});setConfirmed(false);setDayFilter("all");
   try{await validateDlImageFile(next);if(!controller.signal.aborted)setFile(next);}
   catch(failure){if(!controller.signal.aborted)setError(failure.message);}
   finally{if(request.current===controller)setBusy(false);}
  }
  async function read(){
   request.current?.abort();const controller=new AbortController();request.current=controller;setBusy(true);setError("");setResult(null);setMapping({});setNameDrafts({});setNameErrors({});setConfirmed(false);setDayFilter("all");
-  try{const parsed=await readDlImage(file,{signal:controller.signal,onProgress:setProgress});if(!controller.signal.aborted)setResult(parsed);}
+  try{
+   const parsed=await readDlImage(file,{signal:controller.signal,onProgress:setProgress,tableIndex:tableIndex===""?null:Number(tableIndex)});
+   if(!controller.signal.aborted){
+    if(parsed.tableChoices)setTableChoices(parsed.tableChoices);
+    else setResult(parsed);
+   }
+  }
   catch(failure){if(!controller.signal.aborted)setError(failure.message||"อ่านภาพไม่สำเร็จ กรุณาตรวจภาพหรือลงรายการเอง");}
   finally{if(request.current===controller){setBusy(false);setProgress(null);}}
  }
@@ -60,11 +67,12 @@ export default function DlImageImport({data,dataset,datasetLabel,canEdit,glassMo
  return <form className="cal-import-form dl-import-form" ref={form} onSubmit={submit} noValidate>
   {writeTarget&&<label className="ui-field"><span>ประเภทผู้เข้าสอบ</span><select className="apple-input" aria-label="ประเภทผู้เข้าสอบ" value={examType} onChange={event=>{setExamType(event.target.value);setConfirmed(false);}} required><option value="">เลือกประเภทผู้เข้าสอบ</option><option value="student">นักศึกษา</option><option value="staff">บุคลากร</option></select><small>ยืนยันรายการแล้วจะบันทึกไปยัง {writeTarget} และตรวจข้อมูลล่าสุดอีกครั้ง</small></label>}
   <ol className="cal-import-steps" aria-label="ขั้นตอนนำเข้า"><li aria-current={!result?"step":undefined}>1 · เลือกและอ่านภาพ</li><li aria-current={result?"step":undefined}>2 · ตรวจและจับคู่ผู้คุม</li><li>3 · เพิ่มลงปฏิทิน</li></ol>
-  <div className="cal-import-file"><ImageIcon size={26} aria-hidden="true"/><div><strong>{file?.name||"ตารางสอบ Digital Literacy"}</strong><p>PNG/JPEG · ไม่เกิน 10 MB / 12 ล้านพิกเซล · ตารางแบบตัวอย่างที่มีผู้คุม 3 ช่อง</p></div><label className="cal-import-picker"><Upload size={17} aria-hidden="true"/><span>{file?"เปลี่ยนรูปภาพ":"เลือกรูปภาพ"}</span><input type="file" aria-label="เลือกรูปตารางสอบ DL" accept="image/png,image/jpeg,.png,.jpg,.jpeg" disabled={busy||!canEdit} onChange={event=>{choose(event.target.files?.[0]);event.target.value="";}}/></label></div>
+  <div className="cal-import-file"><ImageIcon size={26} aria-hidden="true"/><div><strong>{file?.name||"ตารางสอบ Digital Literacy"}</strong><p>PNG/JPEG · ไม่เกิน 10 MB / 12 ล้านพิกเซล · ตารางที่มีผู้คุม 2 หรือ 3 ช่อง</p></div><label className="cal-import-picker"><Upload size={17} aria-hidden="true"/><span>{file?"เปลี่ยนรูปภาพ":"เลือกรูปภาพ"}</span><input type="file" aria-label="เลือกรูปตารางสอบ DL" accept="image/png,image/jpeg,.png,.jpg,.jpeg" disabled={busy||!canEdit} onChange={event=>{choose(event.target.files?.[0]);event.target.value="";}}/></label></div>
   <p className="cal-form-note">อ่านในอุปกรณ์นี้ ไม่อัปโหลดรูป · ครั้งแรกต้องโหลดตัวอ่านและโมเดลภาษา · ตรวจข้อมูลก่อนเพิ่มทุกครั้ง</p>
   {preview&&<details className="dl-import-source" open={!result}><summary>ดูภาพต้นฉบับ</summary><img data-private="true" src={preview} alt="ตารางสอบต้นฉบับสำหรับตรวจเทียบ" onError={()=>{setPreview("");setError("ไม่สามารถแสดงภาพนี้ได้ กรุณาตรวจไฟล์ PNG/JPEG");}}/></details>}
+  {!result&&tableChoices.length>1&&<label className="ui-field"><span>เลือกตารางที่จะอ่านจากภาพ</span><select className="apple-input" value={tableIndex} disabled={busy||!canEdit} onChange={event=>setTableIndex(event.target.value)}><option value="">เลือกตาราง</option>{tableChoices.map((table,index)=><option key={index} value={String(index)}>ตาราง {index+1} จากบนลงล่าง · {table.rows} แถว · ผู้คุม {table.proctors} ช่อง</option>)}</select><small>นำเข้าทีละตาราง และตรวจว่าประเภทผู้เข้าสอบตรงกับหัวข้อในภาพก่อนบันทึก</small></label>}
   {error&&<p ref={errorRef} tabIndex={-1} role="alert" className="cal-form-error">{error}</p>}
-  {busy?<div className="dl-import-progress" role="status"><p>{progress?.phase==="reading"?"กำลังอ่านวัน เวลา และผู้คุมสอบ…":"กำลังเตรียมตัวอ่านและโมเดลภาษา…"}</p><progress max="1" value={progress?.progress||0}/><GlassButton mode={glassMode} onClick={()=>request.current?.abort()}>หยุดอ่านภาพ</GlassButton></div>:!result&&<div className="cal-dialog-actions"><GlassButton mode={glassMode} onClick={onCancel}>ยกเลิก</GlassButton><GlassButton mode={glassMode} onClick={addRound} disabled={!canEdit}>เพิ่มรายการเอง</GlassButton><GlassButton mode={glassMode} variant="prominent" onClick={read} disabled={!file||!canEdit}>อ่านตารางจากภาพ</GlassButton></div>}
+  {busy?<div className="dl-import-progress" role="status"><p>{progress?.phase==="reading"?"กำลังอ่านวัน เวลา และผู้คุมสอบ…":"กำลังเตรียมตัวอ่านและโมเดลภาษา…"}</p><progress max="1" value={progress?.progress||0}/><GlassButton mode={glassMode} onClick={()=>request.current?.abort()}>หยุดอ่านภาพ</GlassButton></div>:!result&&<div className="cal-dialog-actions"><GlassButton mode={glassMode} onClick={onCancel}>ยกเลิก</GlassButton><GlassButton mode={glassMode} onClick={addRound} disabled={!canEdit}>เพิ่มรายการเอง</GlassButton><GlassButton mode={glassMode} variant="prominent" onClick={read} disabled={!file||!canEdit||(tableChoices.length>1&&tableIndex==="")}>อ่านตารางจากภาพ</GlassButton></div>}
   {result&&<>
    <p className="dl-import-found" role="status">อ่านได้ {result.sourceRows} แถวต้นฉบับ · {result.rows.length} รอบสอบ — กรุณาตรวจวัน เวลา และผู้คุมตามภาพ</p>
    {result.warnings.map(message=><p key={message} className="cal-form-note">{message}</p>)}
@@ -82,7 +90,7 @@ export default function DlImageImport({data,dataset,datasetLabel,canEdit,glassMo
    <label className="ui-field cal-import-room-filter"><span>แสดงวันที่</span><select className="apple-input" value={dayFilter} onChange={event=>setDayFilter(event.target.value)}><option value="all">ทุกวัน</option>{[...new Set(result.rows.map(row=>row.date).filter(Boolean))].sort().map(date=><option key={date}>{date}</option>)}</select></label>
    <div className="cal-import-rows">{result.rows.map((row,index)=>{const problem=plan.issues.find(item=>item.id===row.id),assignments=row.manualProctors||row.proctorKeys.map(key=>mapping[key]||"");return <fieldset className="cal-import-row" key={row.id} data-dl-row={row.id} data-issue={Boolean(problem)} data-selected={row.selected} hidden={dayFilter!=="all"&&row.date!==dayFilter}>
     <legend>รอบ {index+1} · แถวภาพ {row.sourceRow}</legend><label className="cal-import-check"><input className="ui-checkbox" type="checkbox" checked={row.selected} onChange={event=>update(row.id,{selected:event.target.checked})}/>นำเข้ารอบ {index+1}</label>
-    {(!row.date||!row.start||!row.end||row.timeRecovered)&&row.sourceTimeText&&<details className="dl-import-time-source" open={!row.date||!row.start||!row.end}><summary>ตรวจวัน/เวลากับแถวต้นฉบับ</summary>{row.sourceTimePreview&&<img data-private="true" src={row.sourceTimePreview} alt="แถววันและเวลาต้นฉบับสำหรับตรวจแก้"/>}<p className="cal-form-note">ข้อความที่อ่านได้: {row.sourceTimeText}</p></details>}
+    {(row.reviewFirstRow||((!row.date||!row.start||!row.end||row.timeRecovered)&&row.sourceTimeText))&&<details className="dl-import-time-source" open={row.reviewFirstRow||!row.date||!row.start||!row.end}><summary>ตรวจวัน/เวลากับแถวต้นฉบับ</summary>{row.sourceTimePreview&&<img data-private="true" src={row.sourceTimePreview} alt="แถววันและเวลาต้นฉบับสำหรับตรวจแก้"/>}{row.sourceTimeText&&<p className="cal-form-note">ข้อความที่อ่านได้: {row.sourceTimeText}</p>}</details>}
     <div className="dl-import-round-fields">{[["date","วันที่","date"],["start","เริ่ม","time"],["end","สิ้นสุด","time"]].map(([field,label,type])=><label className="ui-field" key={field}><span>{label}</span><input className="apple-input" type={type} name={`${row.id}-${field}`} aria-invalid={Boolean(problem&&(problem.field===field||problem.field==="conflict"&&field==="date"))} aria-describedby={problem?`dl-issue-${row.id}`:undefined} value={row[field]} onChange={event=>update(row.id,{[field]:event.target.value})}/></label>)}</div>
     <details className="dl-import-proctors" open={problem?.field==="proctors"}><summary>ผู้คุมสอบ · {assignments.filter(value=>value&&value!=="none").length} คนที่เลือก</summary><div className="dl-import-round-fields">{assignments.map((value,slot)=><label className="ui-field" key={slot}><span>ผู้คุมช่อง {slot+1}</span><select className="apple-input" aria-label={`รอบ ${index+1} ผู้คุมช่อง ${slot+1}`} value={value} onChange={event=>update(row.id,{manualProctors:assignments.map((id,i)=>i===slot?event.target.value:id)})}>{personOptions}</select></label>)}</div></details>
     {problem&&<p id={`dl-issue-${row.id}`} className="cal-form-error">{problem.message}</p>}

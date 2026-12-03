@@ -36,9 +36,9 @@ export function parseDlTimeCell(text,fallbackText=""){
 }
 
 // Find a ruled table, rather than inferring assignments from OCR reading order.
-export function dlTableGeometry({width,height,data}){
+export function dlTableGeometries({width,height,data}){
  if(!width||!height||width*height>DL_IMAGE_LIMITS.pixels||data.length<width*height*4)throw new Error("ขนาดภาพไม่ถูกต้องหรือใหญ่เกิน 12 ล้านพิกเซล");
- const dark=(x,y)=>{const i=(y*width+x)*4;return data[i+3]>100&&(data[i]*.299+data[i+1]*.587+data[i+2]*.114)<145;};
+ const dark=(x,y)=>{const i=(y*width+x)*4;return data[i+3]>100&&(data[i]*.299+data[i+1]*.587+data[i+2]*.114)<160;};
  const horizontal=[];
  for(let y=0;y<height;y++){
   let start=0,best={start:0,end:0};
@@ -47,15 +47,71 @@ export function dlTableGeometry({width,height,data}){
  }
  const lines=[];for(const line of horizontal){const previous=lines.at(-1);if(previous&&line.y-previous.y<=3&&Math.abs(line.start-previous.start)<8&&Math.abs(line.end-previous.end)<8)continue;lines.push(line);}
  const groups=[];for(const line of lines){let group=groups.find(group=>Math.abs(group[0].start-line.start)<10&&Math.abs(group[0].end-line.end)<10);if(!group){group=[];groups.push(group);}group.push(line);}
- const table=groups.filter(group=>group.length>=3).sort((a,b)=>b.length-a.length)[0];
- if(!table)throw new Error("ไม่พบเส้นตารางแบบตัวอย่าง ใช้ภาพที่ตรงและชัด หรือเพิ่มรายการตรวจแก้เอง");
- const left=table[0].start,right=table[0].end-1,top=table[1].y,bottom=table.at(-1).y;
- const vertical=[];
- for(let x=left;x<=right;x++){let count=0;for(let y=top;y<=bottom;y++)if(dark(x,y))count++;if(count/(bottom-top+1)>.85&&(!vertical.length||x-vertical.at(-1)>3))vertical.push(x);}
- if(vertical.length!==5||table.length-2>DL_IMAGE_LIMITS.tableRows)throw new Error("ตารางนี้ไม่ตรงรูปแบบวัน/เวลาและผู้คุม 3 ช่อง หรือมีแถวมากเกินไป กรุณาตรวจภาพ");
- const rows=table.slice(1,-1).map((line,index)=>({top:line.y,bottom:table[index+2].y})).filter(row=>row.bottom-row.top>=12);
- if(!rows.length)throw new Error("ไม่พบแถวรายการในตาราง");
- return {left,right,top:table[0].y,bottom,columns:vertical,rows};
+ // Two sections can share the same x bounds. A true row has side borders
+ // between consecutive horizontal lines; a gap between tables does not.
+ const coverage=(x,top,bottom)=>{
+  let count=0;
+  for(let y=top;y<=bottom;y++)if(dark(x,y))count++;
+  return count/(bottom-top+1);
+ };
+ const side=(edge,top,bottom)=>[-2,-1,0,1,2].some(offset=>edge+offset>=0&&edge+offset<width&&coverage(edge+offset,top,bottom)>.85);
+ const blocks=[];
+ for(const group of groups){
+  let block=[];
+  for(const line of group){
+   const previous=block.at(-1);
+   const left=block[0]?.start,right=(block[0]?.end??0)-1;
+   if(previous&&!(side(left,previous.y,line.y)&&side(right,previous.y,line.y))){
+    if(block.length>=2)blocks.push(block);
+    block=[];
+   }
+   block.push(line);
+  }
+  if(block.length>=2)blocks.push(block);
+ }
+ const geometries=[];
+ let overLimit=false;
+ for(const table of blocks){
+  const {start:left,end,y:top}=table[0],right=end-1,bottom=table.at(-1).y,firstBottom=table[1].y;
+  const columnsBetween=(from,to)=>{
+   const columns=[];
+   for(let x=Math.max(0,left-2);x<=Math.min(width-1,right+2);x++){
+    if(coverage(x,from,to)>.85&&(!columns.length||x-columns.at(-1)>3))columns.push(x);
+   }
+   return columns;
+  };
+  const validColumns=columns=>[4,5].includes(columns.length)&&Math.abs(columns[0]-left)<=2&&Math.abs(columns.at(-1)-right)<=2;
+  const lowerColumns=table.length>2?columnsBetween(firstBottom,bottom):[];
+  const hasLowerGrid=validColumns(lowerColumns);
+  let mergedHeader=false;
+  if(hasLowerGrid&&firstBottom-top>=12){
+   // The template header retains the date divider and merges every proctor cell.
+   // Check the interior as well so a broken divider does not look like a merge.
+   const upperColumns=columnsBetween(top,firstBottom);
+   const mergedColumns=[lowerColumns[0],lowerColumns[1],lowerColumns.at(-1)];
+   mergedHeader=upperColumns.length===mergedColumns.length&&
+    upperColumns.every((x,index)=>Math.abs(x-mergedColumns[index])<=2)&&
+    lowerColumns.slice(2,-1).every(x=>[-2,-1,0,1,2].every(offset=>coverage(x+offset,top+3,firstBottom-3)<.2));
+  }
+  // Prefer the complete grid below a first row with a missing or partial divider.
+  const columns=hasLowerGrid?lowerColumns:columnsBetween(top,bottom);
+  if(!validColumns(columns))continue;
+  const body=mergedHeader?table.slice(1):table;
+  if(body.length-1>DL_IMAGE_LIMITS.tableRows){overLimit=true;continue;}
+  const rows=body.slice(0,-1).map((line,index)=>({top:line.y,bottom:body[index+1].y}))
+   .filter((row,index)=>row.bottom-row.top>=12||(!mergedHeader&&index===0));
+  const reviewFirstRow=!mergedHeader&&(table.length>2||firstBottom-top<12);
+  if(rows.length)geometries.push({left,right,top,bottom,columns,rows,reviewFirstRow});
+ }
+ if(overLimit)throw new Error("พบตารางเกิน 31 แถว กรุณาแบ่งภาพก่อนนำเข้า");
+ if(!geometries.length)throw new Error("ไม่พบตารางวัน/เวลาและผู้คุม 2 หรือ 3 ช่อง ใช้ภาพตรงและชัด หรือเพิ่มรายการเอง");
+ return geometries.sort((a,b)=>a.top-b.top);
+}
+
+export function dlTableGeometry(image){
+ const tables=dlTableGeometries(image);
+ if(tables.length!==1)throw new Error("พบหลายตาราง กรุณาเลือกตารางที่จะนำเข้า");
+ return tables[0];
 }
 
 export function planDlImport(rows,{participants=75,semester="2/2569",mapping={},people=[]},data){
