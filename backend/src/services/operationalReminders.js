@@ -11,6 +11,7 @@ const dataRows = snapshot => snapshot.docs.map(doc => ({ ...doc.data(), id: doc.
 const weekDays = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 const fullWeekDays = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 const roles = ["staff", "admin", "superadmin"];
+const roomWorklogUrl = profile => (profile.role === "staff" ? "/worklogs/new" : "/admin/record") + "?focus=rooms";
 const notifyToken = profile => profile?.active === true && roles.includes(profile.role) &&
   typeof profile.fcmToken === "string" ? profile.fcmToken.trim() : "";
 
@@ -43,27 +44,27 @@ export function roomPushDrafts({ events, history, roster, clock, profiles }) {
       const duty = effectiveDutyWindow(roster, clock, uid);
       const token = notifyToken(profile);
       return token && duty && minute >= timeMinutes(duty.start) && Math.max(minute, period.start) < timeMinutes(duty.end)
-        ? [{ token, url: (profile.role === "staff" ? "/worklogs/new" : "/admin/record") + "?focus=rooms" }] : [];
+        ? [{ token, url: roomWorklogUrl(profile) }] : [];
     });
     if (recipients.length) drafts.push({ room, period, recipients });
   }
   return drafts;
 }
 
-async function roomPush({ db, clock, now, dispatches, sendToTokens, timestamp }) {
-  if (clock.time < "08:00" || clock.time >= "21:00") return 0;
+async function roomContext({ db, clock, now }) {
+  if (clock.time < "08:00" || clock.time >= "21:00") return null;
   const [index, schedule] = await Promise.all([
     db.doc(RESOURCE_STATUS_INDEX_PATH).get(), db.doc("settings/pushShiftSchedule").get(),
   ]);
-  if (index.data()?.ready !== true || index.data()?.version !== RESOURCE_STATUS_INDEX_VERSION) return 0;
+  if (index.data()?.ready !== true || index.data()?.version !== RESOURCE_STATUS_INDEX_VERSION) return null;
   const roster = schedule.data();
-  if (!["term", "break"].includes(roster?.mode)) return 0;
+  if (!["term", "break"].includes(roster?.mode)) return null;
   const candidates = new Set([...Object.keys(roster.weekly ?? {}), ...Object.keys(roster.overrides?.[clock.date]?.shifts ?? {})]);
   const onDuty = [...candidates].filter(uid => {
     const duty = effectiveDutyWindow(roster, clock, uid);
     return duty && clock.time >= duty.start && clock.time < duty.end;
   });
-  if (!onDuty.length) return 0;
+  if (!onDuty.length) return null;
   const [classrooms, exams, history, profiles] = await Promise.all([
     db.collection("classroomSchedules").where("isActive", "==", true)
       .where("dayOfWeek", "==", fullWeekDays[weekDays.indexOf(clock.day)]).get(),
@@ -72,9 +73,14 @@ async function roomPush({ db, clock, now, dispatches, sendToTokens, timestamp })
     profilesFor(db, onDuty),
   ]);
   const { data, unavailable } = adaptLegacyCalendarForDisplay({ classroomSchedules: dataRows(classrooms), dlExamSchedules: dataRows(exams), users: [] });
-  if (unavailable) return 0;
+  if (unavailable) return null;
   const events = expandCalendar(data, { start: clock.date, end: clock.date });
-  const drafts = roomPushDrafts({ events, history, roster, clock, profiles });
+  return { events, history, roster, clock, profiles };
+}
+
+async function roomPush({ db, clock, dispatches, sendToTokens, timestamp }, context) {
+  if (!context) return 0;
+  const drafts = roomPushDrafts(context);
   let claimed = 0;
   for (const { room, period, recipients } of drafts) {
     const ref = dispatches.doc("room-" + hash(clock.date, room, period.startTime));
@@ -95,6 +101,63 @@ async function roomPush({ db, clock, now, dispatches, sendToTokens, timestamp })
     const status = statuses.every(value => value === "accepted") ? "accepted"
       : statuses.includes("unknown") ? "unknown" : statuses.every(value => value === "failed") ? "failed" : "partial";
     await ref.update({ status });
+  }
+  return claimed;
+}
+
+// Freeze the intended devices at the first dispatch for a room and Bangkok day.
+// Retry confirmed temporary failures only while the original device is still eligible.
+async function roomClosingPush({ db, now, clock, dispatches, sendToTokens, timestamp }, context) {
+  if (!context) return 0;
+  const { events, history, profiles } = context;
+  const minute = timeMinutes(clock.time);
+  const recipients = new Map();
+  for (const profile of profiles.values()) {
+    const token = notifyToken(profile);
+    if (token) recipients.set(token, roomWorklogUrl(profile));
+  }
+
+  let claimed = 0;
+  for (const [room, roomHistory] of Object.entries(history.rooms)) {
+    const final = scheduledRoomPeriods(events, room, timeMinutes).at(-1);
+    if (!final || minute < final.end || !roomHistory?.intervals.some(interval => interval.closedAt === null)) continue;
+
+    const ref = dispatches.doc("room-close-" + hash(clock.date, room));
+    const initial = Object.fromEntries([...recipients.keys()].map(token => [hash(token), { status: "pending", attempts: 0 }]));
+    for (const [token, url] of recipients) {
+      const device = hash(token);
+      const field = "devices." + device;
+      const attempt = await db.runTransaction(async tx => {
+        const current = await tx.get(ref);
+        const previous = (current.exists ? current.data().devices : initial)?.[device];
+        if (previous?.status !== "pending" &&
+            (previous?.status !== "retryable" || now.getTime() < previous.retryAfter)) return 0;
+        const claim = { status: "started", attempts: previous.attempts + 1 };
+        if (current.exists) tx.update(ref, { [field]: claim });
+        else tx.create(ref, { type: "room-close", date: clock.date, room, end: final.endTime,
+          devices: { ...initial, [device]: claim }, timestamp: timestamp() });
+        return claim.attempts;
+      });
+      if (!attempt) continue;
+      claimed++;
+
+      let status = "unknown";
+      try {
+        const response = await sendToTokens([token], `ปิดห้อง ${room}`, `ตารางใช้ห้องสิ้นสุด ${final.endTime} น. ห้องยังเปิดอยู่`, {
+          url, type: "room_closing", tag: ref.id,
+        });
+        const result = response.responses?.[0];
+        if (result?.success === true) status = "accepted";
+        if (result?.success === false) {
+          status = result.error?.code === "messaging/server-unavailable" && attempt < 3 ? "retryable" : "failed";
+        }
+      } catch {
+        // Keep an ambiguous provider outcome claimed to avoid duplicate sends.
+      }
+      const outcome = { status, attempts: attempt };
+      if (status === "retryable") outcome.retryAfter = now.getTime() + 60_000 * 2 ** (attempt - 1);
+      await ref.update({ [field]: outcome });
+    }
   }
   return claimed;
 }
@@ -173,9 +236,14 @@ async function examPush({ db, clock, dispatches, sendToTokens, timestamp }) {
   return claimed;
 }
 
-export async function runOperationalReminders({ db, sendToTokens, timestamp, now = new Date(), roomEnabled, examEnabled }) {
+export async function runOperationalReminders({ db, sendToTokens, timestamp, now = new Date(), roomEnabled, examEnabled, closingEnabled = false }) {
   const clock = reminderClock(now);
   const dispatches = db.collection("operatorNotificationDispatches");
   const args = { db, now, clock, dispatches, sendToTokens, timestamp };
-  return Promise.allSettled([roomEnabled ? roomPush(args) : 0, examEnabled ? examPush(args) : 0]);
+  const rooms = roomEnabled || closingEnabled ? roomContext(args) : null;
+  return Promise.allSettled([
+    roomEnabled ? rooms.then(context => roomPush(args, context)) : 0,
+    examEnabled ? examPush(args) : 0,
+    closingEnabled ? rooms.then(context => roomClosingPush(args, context)) : 0,
+  ]);
 }

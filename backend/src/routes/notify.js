@@ -287,16 +287,20 @@ router.post("/operational-reminders", async (req, res) => {
       !timingSafeEqual(Buffer.from(provided), Buffer.from(expected))) return res.sendStatus(401);
   const roomEnabled = process.env.ENABLE_ROOM_PREPARATION_PUSH === "true";
   const examEnabled = process.env.ENABLE_DL_DUTY_PUSH === "true";
-  if (!roomEnabled && !examEnabled) return res.json({ room: 0, exam: 0 });
+  const closingEnabled = process.env.ENABLE_ROOM_CLOSING_PUSH === "true";
+  if (!roomEnabled && !examEnabled && !closingEnabled) return res.json({ room: 0, exam: 0 });
   try {
-    const [room, exam] = await runOperationalReminders({
-      db: initFirebase().firestore(), sendToTokens, timestamp: () => FieldValue.serverTimestamp(), roomEnabled, examEnabled,
+    const outcomes = await runOperationalReminders({
+      db: initFirebase().firestore(), sendToTokens, timestamp: () => FieldValue.serverTimestamp(),
+      roomEnabled, examEnabled, closingEnabled,
     });
+    const [room, exam, closing] = outcomes;
     const result = {
       room: room.status === "fulfilled" ? room.value : "unavailable",
       exam: exam.status === "fulfilled" ? exam.value : "unavailable",
     };
-    return res.status(room.status === "fulfilled" && exam.status === "fulfilled" ? 200 : 503).json(result);
+    if (closingEnabled) result.closing = closing.status === "fulfilled" ? closing.value : "unavailable";
+    return res.status(outcomes.every(outcome => outcome.status === "fulfilled") ? 200 : 503).json(result);
   } catch {
     return res.sendStatus(503);
   }
