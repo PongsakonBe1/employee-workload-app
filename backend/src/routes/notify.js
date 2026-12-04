@@ -29,13 +29,6 @@ import { notificationAudiences } from "../services/notificationAudience.js";
 
 const router = Router();
 
-// Initialize Firebase on module load
-try {
-  initFirebase();
-} catch {
-  console.warn("⚠️ Firebase not initialized - notifications will fail");
-}
-
 /**
  * Health Check Endpoint
  * ใช้สำหรับ Cron-job.org ping ป้องกัน Render sleep
@@ -69,7 +62,7 @@ router.post("/broadcast", async (req, res) => {
     }
 
     const idToken = authHeader.split("Bearer ")[1];
-    const admin = (await import("firebase-admin")).default;
+    const admin = initFirebase();
     let decodedToken;
     try { decodedToken = await admin.auth().verifyIdToken(idToken, true); }
     catch { return res.sendStatus(401); }
@@ -281,22 +274,34 @@ router.get("/daily-reminder", handleDailyReminder);
 router.post("/daily-reminder", handleDailyReminder);
 
 router.post("/operational-reminders", async (req, res) => {
-  const provided = req.get("x-cron-secret");
-  const expected = env.cronSecret;
-  if (!provided || !expected || Buffer.byteLength(provided) !== Buffer.byteLength(expected) ||
-      !timingSafeEqual(Buffer.from(provided), Buffer.from(expected))) return res.sendStatus(401);
   const roomEnabled = process.env.ENABLE_ROOM_PREPARATION_PUSH === "true";
   const examEnabled = process.env.ENABLE_DL_DUTY_PUSH === "true";
-  if (!roomEnabled && !examEnabled) return res.json({ room: 0, exam: 0 });
+  const closingEnabled = process.env.ENABLE_ROOM_CLOSING_PUSH === "true";
+  const muted = !roomEnabled && !examEnabled && !closingEnabled;
+  const dedicatedSecret = process.env.ROOM_OPERATIONS_CRON_SECRET;
+  const dailySecret = env.cronSecret;
+  // A dedicated secret must also differ under Daily's legacy padded comparison.
+  const dailyKey = value => value.padEnd(64, "0").slice(0, 64);
+  const conflictsWithDaily = dedicatedSecret && dailySecret && dailyKey(dedicatedSecret) === dailyKey(dailySecret);
+  const expected = dedicatedSecret === undefined
+    ? muted && process.env.ALLOW_LEGACY_OPERATIONAL_CRON_SECRET === "true" && dailySecret
+    : !conflictsWithDaily && dedicatedSecret;
+  const provided = req.get("x-cron-secret");
+  if (!provided || !expected || Buffer.byteLength(provided) !== Buffer.byteLength(expected) ||
+      !timingSafeEqual(Buffer.from(provided), Buffer.from(expected))) return res.sendStatus(401);
+  if (muted) return res.json({ room: 0, exam: 0 });
   try {
-    const [room, exam] = await runOperationalReminders({
-      db: initFirebase().firestore(), sendToTokens, timestamp: () => FieldValue.serverTimestamp(), roomEnabled, examEnabled,
+    const outcomes = await runOperationalReminders({
+      db: initFirebase().firestore(), sendToTokens, timestamp: () => FieldValue.serverTimestamp(),
+      roomEnabled, examEnabled, closingEnabled,
     });
+    const [room, exam, closing] = outcomes;
     const result = {
       room: room.status === "fulfilled" ? room.value : "unavailable",
       exam: exam.status === "fulfilled" ? exam.value : "unavailable",
     };
-    return res.status(room.status === "fulfilled" && exam.status === "fulfilled" ? 200 : 503).json(result);
+    if (closingEnabled) result.closing = closing.status === "fulfilled" ? closing.value : "unavailable";
+    return res.status(outcomes.every(outcome => outcome.status === "fulfilled") ? 200 : 503).json(result);
   } catch {
     return res.sendStatus(503);
   }

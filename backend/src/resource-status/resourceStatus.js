@@ -22,9 +22,9 @@ function indexedEvent(log, id, conditionOnly = false) {
   return event;
 }
 
-export async function readRoomUseToday(db, date, now = new Date()) {
+export async function readRoomUseToday(db, date, now = new Date(), rooms = RESOURCE_ROOM_IDS) {
   const midnight = new Date(`${date}T00:00:00+07:00`);
-  const roomHistory = await Promise.all(RESOURCE_ROOM_IDS.filter(id => id.startsWith("4")).map(async id => {
+  const roomHistory = await Promise.all(RESOURCE_ROOM_IDS.filter(id => id.startsWith("4") && rooms.includes(id)).map(async id => {
     try {
       const query = db.collection("worklogs").where("resourceKeys", "array-contains", id);
       const [previous, today] = await db.runTransaction(async transaction => Promise.all([
