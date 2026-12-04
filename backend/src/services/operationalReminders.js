@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { adaptLegacyCalendarForDisplay } from "../calendar-runtime/frontend/lib/calendarDataAdapter.js";
-import { addCalendarDays, expandCalendar, timeMinutes } from "../calendar-runtime/frontend/lib/calendarView.js";
+import { CALENDAR_ROOMS, addCalendarDays, expandCalendar, timeMinutes } from "../calendar-runtime/frontend/lib/calendarView.js";
 import { readRoomUseToday } from "../resource-status/resourceStatus.js";
 import { RESOURCE_STATUS_INDEX_PATH, RESOURCE_STATUS_INDEX_VERSION } from "../resource-status/resourceStatusIndex.js";
-import { roomOpeningNeeded, scheduledRoomPeriods } from "../resource-status/roomOperationalRules.js";
+import { roomOpeningLeadMinutes, roomOpeningNeeded, scheduledRoomPeriods } from "../resource-status/roomOperationalRules.js";
 import { effectiveDutyWindow, reminderClock } from "./reminderSchedule.js";
 
 const hash = (...parts) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
@@ -34,24 +34,40 @@ async function deliver(refs, tokens, sendToTokens, title, body, data) {
   return status;
 }
 
-export function roomPushDrafts({ events, history, roster, clock, profiles }) {
-  const minute = timeMinutes(clock.time);
-  const drafts = [];
-  for (const [room, roomHistory] of Object.entries(history.rooms)) {
-    const period = scheduledRoomPeriods(events, room, timeMinutes).find(row => row.end > minute);
-    if (!period || minute >= period.start + 15 || !roomOpeningNeeded(roomHistory, period, { date: clock.date, minute })) continue;
-    const recipients = [...profiles].flatMap(([uid, profile]) => {
-      const duty = effectiveDutyWindow(roster, clock, uid);
-      const token = notifyToken(profile);
-      return token && duty && minute >= timeMinutes(duty.start) && Math.max(minute, period.start) < timeMinutes(duty.end)
-        ? [{ token, url: roomWorklogUrl(profile) }] : [];
-    });
-    if (recipients.length) drafts.push({ room, period, recipients });
-  }
-  return drafts;
+const roomNumber = value => typeof value === "string" ? value.trim().replace(/^ห้อง\s*/, "") : "";
+const outsideRoomScope = value => /^[1-9]\d{2}$/.test(roomNumber(value)) && !roomNumber(value).startsWith("4");
+
+function roomExamRows(records) {
+  return records.flatMap(record => {
+    if (!Array.isArray(record.locations) || !record.locations.length) {
+      return record.locations == null && outsideRoomScope(record.location) ? [] : [record];
+    }
+    const locations = record.locations.filter(room => !outsideRoomScope(room));
+    // Preserve ambiguity if the legacy field points to an unaccounted-for room.
+    if (record.location != null && !outsideRoomScope(record.location) &&
+        !locations.some(room => roomNumber(room) === roomNumber(record.location))) {
+      return [{ ...record, locations: [] }];
+    }
+    return locations.length ? [{ ...record, locations }] : [];
+  });
 }
 
-async function roomContext({ db, clock, now }) {
+function activeAt(duty, clock) {
+  return duty && clock.date === duty.date && clock.time >= duty.start && clock.time < duty.end;
+}
+
+function openingDue(period, clock) {
+  const minute = timeMinutes(clock.time);
+  return period && minute >= period.start - roomOpeningLeadMinutes && minute < Math.min(period.start + 15, period.end);
+}
+
+function closingDue(final, clock, date) {
+  // The minute immediately before the end belongs to the shift responsible for the period.
+  const cutoff = final.endTime <= "16:00" ? "16:00" : "21:00";
+  return clock.date === date && clock.time >= final.endTime && clock.time < cutoff;
+}
+
+async function roomContext({ db, clock, now, roomEnabled, closingEnabled }) {
   if (clock.time < "08:00" || clock.time >= "21:00") return null;
   const [index, schedule] = await Promise.all([
     db.doc(RESOURCE_STATUS_INDEX_PATH).get(), db.doc("settings/pushShiftSchedule").get(),
@@ -60,29 +76,57 @@ async function roomContext({ db, clock, now }) {
   const roster = schedule.data();
   if (!["term", "break"].includes(roster?.mode)) return null;
   const candidates = new Set([...Object.keys(roster.weekly ?? {}), ...Object.keys(roster.overrides?.[clock.date]?.shifts ?? {})]);
-  const onDuty = [...candidates].filter(uid => {
-    const duty = effectiveDutyWindow(roster, clock, uid);
-    return duty && clock.time >= duty.start && clock.time < duty.end;
-  });
-  if (!onDuty.length) return null;
-  const [classrooms, exams, history, profiles] = await Promise.all([
+  const duties = new Map([...candidates].map(uid => [uid, effectiveDutyWindow(roster, clock, uid)])
+    .filter(([, duty]) => activeAt(duty, clock)));
+  if (!duties.size) return null;
+  const [classrooms, exams] = await Promise.all([
     db.collection("classroomSchedules").where("isActive", "==", true)
       .where("dayOfWeek", "==", fullWeekDays[weekDays.indexOf(clock.day)]).get(),
     db.collection("dlExamSchedules").where("date", "==", clock.date).get(),
-    readRoomUseToday(db, clock.date, now),
-    profilesFor(db, onDuty),
   ]);
-  const { data, unavailable } = adaptLegacyCalendarForDisplay({ classroomSchedules: dataRows(classrooms), dlExamSchedules: dataRows(exams), users: [] });
+  const { data, unavailable } = adaptLegacyCalendarForDisplay({
+    classroomSchedules: dataRows(classrooms).filter(row => !outsideRoomScope(row.room)),
+    dlExamSchedules: roomExamRows(dataRows(exams)),
+    users: [],
+  });
   if (unavailable) return null;
   const events = expandCalendar(data, { start: clock.date, end: clock.date });
-  return { events, history, roster, clock, profiles };
+  const minute = timeMinutes(clock.time);
+  const plans = new Map();
+  for (const room of CALENDAR_ROOMS) {
+    const periods = scheduledRoomPeriods(events, room, timeMinutes);
+    const next = periods.find(period => period.end > minute);
+    const final = periods.at(-1);
+    const opening = roomEnabled && openingDue(next, clock)
+      ? [...duties].filter(([, duty]) => next.startTime < duty.end).map(([uid]) => uid) : [];
+    const closing = closingEnabled && final && closingDue(final, clock, clock.date)
+      ? [...duties].filter(([, duty]) => duty.start < final.endTime && final.endTime <= duty.end).map(([uid]) => uid) : [];
+    if (opening.length || closing.length) plans.set(room, { next, final, opening, closing });
+  }
+  if (!plans.size) return null;
+  const { rooms } = await readRoomUseToday(db, clock.date, now, [...plans.keys()]);
+  for (const [room, plan] of plans) {
+    const history = rooms[room];
+    if (plan.opening.length && !roomOpeningNeeded(history, plan.next, { date: clock.date, minute })) plan.opening = [];
+    if (!history?.intervals.some(interval => interval.closedAt === null)) plan.closing = [];
+  }
+  const ids = new Set([...plans.values()].flatMap(({ opening, closing }) => [...opening, ...closing]));
+  const profiles = await profilesFor(db, [...ids]);
+  const recipients = uids => uids.flatMap(uid => {
+    const profile = profiles.get(uid);
+    const token = notifyToken(profile);
+    return token ? [{ token, url: roomWorklogUrl(profile), duty: duties.get(uid) }] : [];
+  });
+  return [...plans].map(([room, { next, final, opening, closing }]) => ({
+    room, next, final, opening: recipients(opening), closing: recipients(closing),
+  }));
 }
 
-async function roomPush({ db, clock, dispatches, sendToTokens, timestamp }, context) {
+async function roomPush({ db, clock, dispatches, sendToTokens, timestamp, dispatchNow }, context) {
   if (!context) return 0;
-  const drafts = roomPushDrafts(context);
   let claimed = 0;
-  for (const { room, period, recipients } of drafts) {
+  for (const { room, next: period, opening } of context) {
+    if (!opening.length) continue;
     const ref = dispatches.doc("room-" + hash(clock.date, room, period.startTime));
     const claimedNow = await db.runTransaction(async tx => {
       if ((await tx.get(ref)).exists) return false;
@@ -90,9 +134,16 @@ async function roomPush({ db, clock, dispatches, sendToTokens, timestamp }, cont
       return true;
     });
     if (!claimedNow) continue;
+    const dispatch = reminderClock(dispatchNow());
+    const eligible = opening.filter(({ duty }) => activeAt(duty, dispatch) && openingDue(period, dispatch));
+    if (!eligible.length) {
+      // No provider call occurred. A later tick may still prepare the room for the new shift.
+      await ref.delete();
+      continue;
+    }
     claimed++;
     // Resolve multiple accounts with the same device token to one notification.
-    const byToken = new Map(recipients.map(row => [row.token, row.url]));
+    const byToken = new Map(eligible.map(row => [row.token, row.url]));
     const outcomes = await Promise.allSettled([...new Set(byToken.values())].map(url => deliver([], [...byToken].flatMap(([token, target]) =>
       url === target ? [token] : []), sendToTokens, `เตรียมเปิดห้อง ${room}`, `เริ่มใช้ห้อง ${period.startTime} น.`, {
       url, type: "room_preparation", tag: ref.id,
@@ -107,24 +158,15 @@ async function roomPush({ db, clock, dispatches, sendToTokens, timestamp }, cont
 
 // Freeze the intended devices at the first dispatch for a room and Bangkok day.
 // Retry confirmed temporary failures only while the original device is still eligible.
-async function roomClosingPush({ db, now, clock, dispatches, sendToTokens, timestamp }, context) {
+async function roomClosingPush({ db, now, clock, dispatches, sendToTokens, timestamp, dispatchNow }, context) {
   if (!context) return 0;
-  const { events, history, profiles } = context;
-  const minute = timeMinutes(clock.time);
-  const recipients = new Map();
-  for (const profile of profiles.values()) {
-    const token = notifyToken(profile);
-    if (token) recipients.set(token, roomWorklogUrl(profile));
-  }
-
   let claimed = 0;
-  for (const [room, roomHistory] of Object.entries(history.rooms)) {
-    const final = scheduledRoomPeriods(events, room, timeMinutes).at(-1);
-    if (!final || minute < final.end || !roomHistory?.intervals.some(interval => interval.closedAt === null)) continue;
-
+  for (const { room, final, closing } of context) {
+    if (!closing.length) continue;
+    const recipients = new Map(closing.map(recipient => [recipient.token, recipient]));
     const ref = dispatches.doc("room-close-" + hash(clock.date, room));
     const initial = Object.fromEntries([...recipients.keys()].map(token => [hash(token), { status: "pending", attempts: 0 }]));
-    for (const [token, url] of recipients) {
+    for (const [token, { url, duty }] of recipients) {
       const device = hash(token);
       const field = "devices." + device;
       const attempt = await db.runTransaction(async tx => {
@@ -139,6 +181,11 @@ async function roomClosingPush({ db, now, clock, dispatches, sendToTokens, times
         return claim.attempts;
       });
       if (!attempt) continue;
+      const dispatch = reminderClock(dispatchNow());
+      if (!closingDue(final, dispatch, clock.date) || !activeAt(duty, dispatch)) {
+        await ref.update({ [field]: { status: "expired", attempts: attempt } });
+        continue;
+      }
       claimed++;
 
       let status = "unknown";
@@ -236,10 +283,17 @@ async function examPush({ db, clock, dispatches, sendToTokens, timestamp }) {
   return claimed;
 }
 
-export async function runOperationalReminders({ db, sendToTokens, timestamp, now = new Date(), roomEnabled, examEnabled, closingEnabled = false }) {
+export async function runOperationalReminders({
+  db, sendToTokens, timestamp, now, dispatchNow = now === undefined ? () => new Date() : () => now,
+  roomEnabled, examEnabled, closingEnabled = false,
+}) {
+  if (!roomEnabled && !examEnabled && !closingEnabled) {
+    return Promise.allSettled([0, 0, 0]);
+  }
+  now ??= dispatchNow();
   const clock = reminderClock(now);
   const dispatches = db.collection("operatorNotificationDispatches");
-  const args = { db, now, clock, dispatches, sendToTokens, timestamp };
+  const args = { db, now, clock, dispatches, sendToTokens, timestamp, dispatchNow, roomEnabled, closingEnabled };
   const rooms = roomEnabled || closingEnabled ? roomContext(args) : null;
   return Promise.allSettled([
     roomEnabled ? rooms.then(context => roomPush(args, context)) : 0,
