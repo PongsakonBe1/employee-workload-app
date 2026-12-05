@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { adaptLegacyCalendarForDisplay } from "../calendar-runtime/frontend/lib/calendarDataAdapter.js";
-import { CALENDAR_ROOMS, addCalendarDays, expandCalendar, timeMinutes } from "../calendar-runtime/frontend/lib/calendarView.js";
+import { CALENDAR_ROOMS, expandCalendar, timeMinutes } from "../calendar-runtime/frontend/lib/calendarView.js";
 import { readRoomUseToday } from "../resource-status/resourceStatus.js";
 import { RESOURCE_STATUS_INDEX_PATH, RESOURCE_STATUS_INDEX_VERSION } from "../resource-status/resourceStatusIndex.js";
 import { roomOpeningLeadMinutes, roomOpeningNeeded, scheduledRoomPeriods } from "../resource-status/roomOperationalRules.js";
@@ -12,7 +12,7 @@ const weekDays = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 const fullWeekDays = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 const roles = ["staff", "admin", "superadmin"];
 const roomWorklogUrl = profile => (profile.role === "staff" ? "/worklogs/new" : "/admin/record") + "?focus=rooms";
-const notifyToken = profile => profile?.active === true && roles.includes(profile.role) &&
+export const notifyToken = profile => profile?.active === true && roles.includes(profile.role) &&
   typeof profile.fcmToken === "string" ? profile.fcmToken.trim() : "";
 
 async function profilesFor(db, ids) {
@@ -209,85 +209,11 @@ async function roomClosingPush({ db, now, clock, dispatches, sendToTokens, times
   return claimed;
 }
 
-export function dlAssignments(events, source) {
-  const assignments = new Map();
-  for (const event of events) {
-    const proctors = source.get(event.id)?.proctors;
-    if (!Array.isArray(proctors)) continue;
-    const ids = new Set(proctors.map(person => typeof person === "string" ? person : person?.id ?? person?.userId ?? person?.uid));
-    for (const uid of ids) {
-      if (typeof uid !== "string" || !uid || uid.length > 128 || uid.includes("/") || [".", ".."].includes(uid)) continue;
-      const rounds = assignments.get(uid) ?? [];
-      rounds.push(event);
-      assignments.set(uid, rounds);
-    }
-  }
-  return assignments;
-}
-
-function dlRoundText(event) {
-  return `${event.start}–${event.end} ห้อง ${event.rooms.join("+")}${event.participants ? ` ผู้สอบ ${event.participants} คน` : ""}`;
-}
-
-async function examPush({ db, clock, dispatches, sendToTokens, timestamp }) {
-  const previousDaySlot = clock.time >= "16:00" && clock.time <= "16:05";
-  const morningSlot = clock.time >= "08:00" && clock.time <= "08:05";
-  if (!previousDaySlot && !morningSlot) return 0;
-  const date = previousDaySlot ? addCalendarDays(clock.date, 1) : clock.date;
-  const records = dataRows(await db.collection("dlExamSchedules").where("date", "==", date).get());
-  const { data, unavailable } = adaptLegacyCalendarForDisplay({ classroomSchedules: [], dlExamSchedules: records, users: [] });
-  if (unavailable) return 0;
-  const events = data.events.sort((a, b) => a.start.localeCompare(b.start));
-  const assignments = dlAssignments(events, new Map(records.map(row => ["dlExamSchedules:" + row.id, row])));
-  const baselineRef = dispatches.doc("dl-baseline-" + date);
-  const key = (uid, event) => hash(date, uid, event.id);
-  let baseline;
-  if (previousDaySlot) {
-    const original = [...assignments].flatMap(([uid, rounds]) => rounds.map(event => key(uid, event)));
-    const recorded = await db.runTransaction(async tx => {
-      const snapshot = await tx.get(baselineRef);
-      if (snapshot.exists) return snapshot.data().assignments;
-      tx.create(baselineRef, { type: "dl-baseline", date, assignments: original, timestamp: timestamp() });
-      return original;
-    });
-    if (!Array.isArray(recorded)) return 0;
-    baseline = new Set(recorded);
-  } else {
-    const saved = (await baselineRef.get()).data();
-    if (!Array.isArray(saved?.assignments)) return 0;
-    baseline = new Set(saved.assignments);
-  }
-  const profiles = await profilesFor(db, [...assignments.keys()]);
-  let claimed = 0;
-  for (const [uid, rounds] of assignments) {
-    const token = notifyToken(profiles.get(uid));
-    if (!token) continue;
-    const due = rounds.filter(event => previousDaySlot ? baseline.has(key(uid, event))
-      : event.start > clock.time && event.start < "12:00" && !baseline.has(key(uid, event)));
-    const refs = due.map(event => dispatches.doc("dl-" + key(uid, event)));
-    if (!refs.length) continue;
-    const pending = await db.runTransaction(async tx => {
-      const records = await tx.getAll(...refs);
-      const indices = records.flatMap((record, index) => record.exists ? [] : [index]);
-      for (const index of indices) tx.create(refs[index], { type: "dl", date, recipientId: uid, status: "started", timestamp: timestamp() });
-      return indices;
-    });
-    if (!pending.length) continue;
-    claimed++;
-    const text = pending.slice(0, 4).map(index => dlRoundText(due[index]));
-    if (pending.length > text.length) text.push(`อีก ${pending.length - text.length} รอบในปฏิทิน`);
-    await deliver(pending.map(index => refs[index]), [token], sendToTokens,
-      `${previousDaySlot ? "พรุ่งนี้" : "วันนี้"}คุณคุมสอบ DL ${pending.length} รอบ`, text.join(" · "),
-      { type: "dl_duty", url: "/calendar?date=" + date, tag: "dl-" + hash(date, uid, morningSlot) });
-  }
-  return claimed;
-}
-
 export async function runOperationalReminders({
   db, sendToTokens, timestamp, now, dispatchNow = now === undefined ? () => new Date() : () => now,
-  roomEnabled, examEnabled, closingEnabled = false,
+  roomEnabled, closingEnabled = false,
 }) {
-  if (!roomEnabled && !examEnabled && !closingEnabled) {
+  if (!roomEnabled && !closingEnabled) {
     return Promise.allSettled([0, 0, 0]);
   }
   now ??= dispatchNow();
@@ -297,7 +223,7 @@ export async function runOperationalReminders({
   const rooms = roomEnabled || closingEnabled ? roomContext(args) : null;
   return Promise.allSettled([
     roomEnabled ? rooms.then(context => roomPush(args, context)) : 0,
-    examEnabled ? examPush(args) : 0,
+    0,
     closingEnabled ? rooms.then(context => roomClosingPush(args, context)) : 0,
   ]);
 }

@@ -24,6 +24,7 @@ import {
 } from "../services/fcm.js";
 import { isReminderTime, reminderClock, shiftRecipientIds, shiftReminderSlot } from "../services/reminderSchedule.js";
 import { getPushPublicHoliday } from "../services/pushPublicHolidays.js";
+import { runDlProctorReminders } from "../services/dlProctorReminders.js";
 import { runOperationalReminders } from "../services/operationalReminders.js";
 import { notificationAudiences } from "../services/notificationAudience.js";
 
@@ -275,9 +276,8 @@ router.post("/daily-reminder", handleDailyReminder);
 
 router.post("/operational-reminders", async (req, res) => {
   const roomEnabled = process.env.ENABLE_ROOM_PREPARATION_PUSH === "true";
-  const examEnabled = process.env.ENABLE_DL_DUTY_PUSH === "true";
   const closingEnabled = process.env.ENABLE_ROOM_CLOSING_PUSH === "true";
-  const muted = !roomEnabled && !examEnabled && !closingEnabled;
+  const muted = !roomEnabled && !closingEnabled;
   const dedicatedSecret = process.env.ROOM_OPERATIONS_CRON_SECRET;
   const dailySecret = env.cronSecret;
   // A dedicated secret must also differ under Daily's legacy padded comparison.
@@ -293,7 +293,7 @@ router.post("/operational-reminders", async (req, res) => {
   try {
     const outcomes = await runOperationalReminders({
       db: initFirebase().firestore(), sendToTokens, timestamp: () => FieldValue.serverTimestamp(),
-      roomEnabled, examEnabled, closingEnabled,
+      roomEnabled, closingEnabled,
     });
     const [room, exam, closing] = outcomes;
     const result = {
@@ -302,6 +302,26 @@ router.post("/operational-reminders", async (req, res) => {
     };
     if (closingEnabled) result.closing = closing.status === "fulfilled" ? closing.value : "unavailable";
     return res.status(outcomes.every(outcome => outcome.status === "fulfilled") ? 200 : 503).json(result);
+  } catch {
+    return res.sendStatus(503);
+  }
+});
+
+router.post("/dl-proctor-reminders", async (req, res) => {
+  const supplied = req.get("x-cron-secret");
+  const expected = process.env.DL_DUTY_CRON_SECRET;
+  const roomSecret = process.env.ROOM_OPERATIONS_CRON_SECRET;
+  const dailySecret = env.cronSecret;
+  const dailyKey = value => value.padEnd(64, "0").slice(0, 64);
+  if (!supplied || !expected || expected === roomSecret ||
+      (dailySecret && dailyKey(expected) === dailyKey(dailySecret)) ||
+      Buffer.byteLength(supplied) !== Buffer.byteLength(expected) ||
+      !timingSafeEqual(Buffer.from(supplied), Buffer.from(expected))) return res.sendStatus(401);
+  if (process.env.ENABLE_DL_DUTY_PUSH !== "true") return res.json({ exam: 0, missingStart: 0 });
+  try {
+    return res.json(await runDlProctorReminders({
+      db: initFirebase().firestore(), sendToTokens, timestamp: () => FieldValue.serverTimestamp(),
+    }));
   } catch {
     return res.sendStatus(503);
   }
