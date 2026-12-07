@@ -551,6 +551,25 @@ describe("DL proctor reminders", () => {
     expect(qa.send.mock.calls.at(-1)[0]).toEqual(["synthetic-pm"]);
   });
 
+  it("includes a newly assigned round in the summary after claim and refreshes it on retry", async () => {
+    const qa = fixture({ exams: {
+      morning: dlRound("09:00", ["am"], { date: tuesday }),
+      evening: dlRound("17:00", ["pm"], { date: tuesday }),
+    } });
+    qa.send.mockResolvedValueOnce(transient);
+    afterDlClaim(qa, () => { qa.exams.evening.proctors = ["am"]; });
+    expect((await runDl(qa, "16:00")).exam).toBe(1);
+    expect(qa.send).toHaveBeenCalledExactlyOnceWith(["synthetic-am"],
+      "พรุ่งนี้คุณคุมสอบ DL 2 รอบ", "เริ่ม 09:00 น. 401 · เริ่ม 17:00 น. 401", expect.any(Object));
+
+    afterDlClaim(qa, () => { qa.exams.morning.startTime = "09:30"; });
+    expect((await runDl(qa, "16:01")).exam).toBe(1);
+    expect(qa.send).toHaveBeenNthCalledWith(2, ["synthetic-am"],
+      "พรุ่งนี้คุณคุมสอบ DL 2 รอบ", "เริ่ม 09:30 น. 401 · เริ่ม 17:00 น. 401", expect.any(Object));
+    expect((await runDl(qa, "16:02")).exam).toBe(0);
+    expect(qa.send).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     ["inactive", users => { users.am.active = false; }],
     ["missing profile", users => { delete users.am; }],

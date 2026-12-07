@@ -28,6 +28,13 @@ function examRound(record, date) {
   return { id: record.id, proctors, start, rooms };
 }
 
+const roundsForDate = (schedule, date) => schedule.where("date", "==", date).limit(maxRoundsPerDate + 1);
+
+function readRounds(snapshot, date) {
+  if (snapshot.docs.length > maxRoundsPerDate) throw Error("DL schedules exceed the per-date read limit");
+  return snapshot.docs.map(record => examRound(record, date)).filter(Boolean);
+}
+
 const dueFor = (date, round) => round.start ? instant(date, round.start) - lead : NaN;
 const hash = (...parts) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 
@@ -41,7 +48,16 @@ async function dispatch({ db, rounds, uid, date, summaryDue, due, dispatchNow, s
   const profileRef = db.collection("users").doc(uid);
   const schedule = db.collection("dlExamSchedules");
   const roundRefs = rounds.map(round => schedule.doc(round.id));
-  async function readAuthority(tx) {
+  async function readAuthority(tx, refreshSummary = false) {
+    if (refreshSummary) {
+      const [profile, snapshot] = await Promise.all([
+        tx.get(profileRef), tx.get(roundsForDate(schedule, date)),
+      ]);
+      return {
+        eligible: readRounds(snapshot, date).filter(round => round.proctors.includes(uid)),
+        token: notifyToken(profile.data()),
+      };
+    }
     const [profile, ...records] = await Promise.all([
       tx.get(profileRef), ...roundRefs.map(ref => tx.get(ref)),
     ]);
@@ -82,7 +98,7 @@ async function dispatch({ db, rounds, uid, date, summaryDue, due, dispatchNow, s
   // after this snapshot can still race delivery across Firestore and FCM.
   let authority;
   try {
-    authority = await db.runTransaction(readAuthority, { readOnly: true });
+    authority = await db.runTransaction(tx => readAuthority(tx, summary), { readOnly: true });
   } catch (error) {
     await releaseUnsentClaim();
     throw error;
@@ -140,9 +156,8 @@ export async function runDlProctorReminders({
   ]);
   const dates = new Set([...dueDates, ...(summaryDate ? [summaryDate] : [])]);
   const schedules = await Promise.all([...dates].map(async date => {
-    const snapshot = await db.collection("dlExamSchedules").where("date", "==", date).limit(maxRoundsPerDate + 1).get();
-    if (snapshot.docs.length > maxRoundsPerDate) throw Error("DL schedules exceed the per-date read limit");
-    return [date, snapshot.docs.map(record => examRound(record, date)).filter(Boolean)];
+    const snapshot = await roundsForDate(db.collection("dlExamSchedules"), date).get();
+    return [date, readRounds(snapshot, date)];
   }));
   const common = { db, dispatchNow, sendToTokens, timestamp };
   let exam = 0;
