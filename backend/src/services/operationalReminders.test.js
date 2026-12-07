@@ -1,6 +1,7 @@
 import express from "express";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RESOURCE_STATUS_INDEX_PATH, RESOURCE_STATUS_INDEX_VERSION } from "../resource-status/resourceStatusIndex.js";
+import { runDlProctorReminders } from "./dlProctorReminders.js";
 import { runOperationalReminders } from "./operationalReminders.js";
 
 const provider = vi.hoisted(() => ({ initFirebase: vi.fn(), sendToTokens: vi.fn() }));
@@ -39,6 +40,7 @@ const matches = {
 function firestoreFixture({ classes, exams, roster, users, logs, brokenRoom, ready }) {
   const dispatches = new Map();
   const historyReads = [];
+  const examReads = [];
   const profileReads = [];
   const collections = {
     users, classroomSchedules: classes, dlExamSchedules: exams, worklogs: logs,
@@ -50,7 +52,7 @@ function firestoreFixture({ classes, exams, roster, users, logs, brokenRoom, rea
   const snapshot = (id, value) => ({ id, exists: value !== undefined, data: () => structuredClone(value) });
   const doc = (path, id) => ({
     id,
-    read: () => snapshot(id, path === "operatorNotificationDispatches" ? dispatches.get(id) : collections[path]?.[id]),
+    get: async () => snapshot(id, path === "operatorNotificationDispatches" ? dispatches.get(id) : collections[path]?.[id]),
     delete: async () => dispatches.delete(id),
     update: async fields => {
       const record = dispatches.get(id);
@@ -67,6 +69,7 @@ function firestoreFixture({ classes, exams, roster, users, logs, brokenRoom, rea
       orderBy: field => query(path, [...rows].sort(([, a], [, b]) => b[field] - a[field]), limit, room),
       limit: count => query(path, rows, count, room),
       get: async () => {
+        if (path === "dlExamSchedules") examReads.push(Math.max(1, Math.min(rows.length, limit)));
         if (path === "worklogs") historyReads.push(room);
         if (path === "worklogs" && brokenRoom && rows.some(([, row]) => row.room === brokenRoom)) throw Error("Synthetic index failure");
         return { docs: rows.slice(0, limit).map(([id, row]) => snapshot(id, row)) };
@@ -80,12 +83,12 @@ function firestoreFixture({ classes, exams, roster, users, logs, brokenRoom, rea
     collection: path => query(path, Object.entries(collections[path] ?? {})),
     getAll: async (...refs) => {
       profileReads.push(...refs.map(ref => ref.id));
-      return refs.map(ref => ref.read());
+      return Promise.all(refs.map(ref => ref.get()));
     },
     runTransaction: (operation, options) => {
       if (options?.readOnly) return operation({ get: ref => ref.get() });
       const result = pending.then(() => operation({
-        get: async ref => ref.read(),
+        get: ref => ref.get(),
         create: (ref, data) => {
           if (dispatches.has(ref.id)) throw Error("Duplicate synthetic Firestore document");
           dispatches.set(ref.id, structuredClone(data));
@@ -96,7 +99,7 @@ function firestoreFixture({ classes, exams, roster, users, logs, brokenRoom, rea
       return result;
     },
   };
-  return { db, dispatches, historyReads, profileReads };
+  return { db, dispatches, historyReads, profileReads, examReads };
 }
 
 function fixture(options = {}) {
@@ -109,12 +112,12 @@ function fixture(options = {}) {
     ready: true,
     ...options,
   };
-  const { db, dispatches, historyReads, profileReads } = firestoreFixture(rows);
+  const { db, dispatches, historyReads, profileReads, examReads } = firestoreFixture(rows);
   const send = vi.fn().mockResolvedValue(accepted);
   const run = (time, flags = { closingEnabled: true }, date = monday) => runOperationalReminders({
     db, sendToTokens: send, timestamp: () => "fixture-clock", now: at(time, date), ...flags,
   });
-  return { ...rows, db, send, dispatches, historyReads, profileReads, run };
+  return { ...rows, db, send, dispatches, historyReads, profileReads, examReads, run };
 }
 const fulfilled = value => ({ status: "fulfilled", value });
 
@@ -402,6 +405,252 @@ describe("operational reminder gates and opening regression", () => {
       expect(await (await post(dedicated)).json()).toEqual({ room: 0, exam: 0, closing: 0 });
     } finally {
       await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+});
+
+const tuesday = "2026-12-01";
+const dlRound = (start, proctors, fields) => exam(["401"], start, "23:59", { proctors, ...fields });
+const runDl = (qa, time, date = monday, dispatchNow) => runDlProctorReminders({
+  db: qa.db, sendToTokens: qa.send, timestamp: () => "fixture-clock", now: at(time, date), dispatchNow,
+});
+
+describe("DL proctor reminders", () => {
+  it("sends a next-calendar-day summary of only each active proctor's own rounds", async () => {
+    const qa = fixture({ exams: {
+      morning: dlRound("09:00", ["am", { uid: "am" }, "inactive"], { date: tuesday }),
+      afternoon: dlRound("13:30", [{ userId: "pm" }], { date: tuesday }),
+      unknown: dlRound(undefined, ["am"], { date: tuesday, timeSlot: "afternoon" }),
+      cancelled: dlRound("17:00", ["am"], { date: tuesday, isActive: false }),
+    }, users: { am: profile("synthetic-am"), pm: profile("synthetic-pm"), inactive: profile("no-send", { active: false }) } });
+    expect((await runDl(qa, "15:59")).exam).toBe(0);
+    expect(await runDl(qa, "16:00")).toEqual({ exam: 2, missingStart: 1 });
+    expect((await runDl(qa, "16:01")).exam).toBe(0);
+    expect(qa.send.mock.calls.map(([tokens, title, body, data]) => [tokens, title, body, data.url])).toEqual([
+      [["synthetic-am"], "พรุ่งนี้คุณคุมสอบ DL 2 รอบ", "เริ่ม 09:00 น. 401 · ยังไม่ระบุเวลาเริ่ม 401", "/calendar?date=" + tuesday],
+      [["synthetic-pm"], "พรุ่งนี้คุณคุมสอบ DL 1 รอบ", "เริ่ม 13:30 น. 401", "/calendar?date=" + tuesday],
+    ]);
+    expect(qa.historyReads).toEqual([]);
+  });
+
+  it.each([
+    ["09:00", "06:59", "07:00", "07:30"], ["13:30", "11:29", "11:30", "12:00"], ["17:00", "14:59", "15:00", "15:30"],
+  ])("alerts from the actual start %s, independent of the 16:00 summary", async (start, before, due, arrival) => {
+    const qa = fixture({ exams: { round: dlRound(start, ["am", { id: "am" }, "unassigned"]), noTime: dlRound(undefined, ["pm"], { timeSlot: "afternoon" }) } });
+    expect((await runDl(qa, before)).exam).toBe(0);
+    expect(await runDl(qa, due)).toEqual({ exam: 1, missingStart: 1 });
+    expect((await runDl(qa, arrival)).exam).toBe(0);
+    expect(qa.send).toHaveBeenCalledExactlyOnceWith(["synthetic-am"], expect.any(String), expect.stringContaining(arrival),
+      expect.objectContaining({ type: "dl_duty", url: "/calendar?date=" + monday }));
+  });
+
+  it("uses Bangkok boundaries for midnight-adjacent starts and the next year summary", async () => {
+    const examDate = "2027-01-01";
+    const qa = fixture({ exams: { round: dlRound("00:45", ["am"], { date: examDate }) } });
+    expect((await runDl(qa, "16:00", "2026-12-31")).exam).toBe(1);
+    expect((await runDl(qa, "22:44", "2026-12-31")).exam).toBe(0);
+    expect((await runDl(qa, "22:45", "2026-12-31")).exam).toBe(1);
+    expect(qa.send.mock.calls[1][2]).toContain("23:15");
+    expect(qa.send.mock.calls[1][3].url).toBe("/calendar?date=" + examDate);
+  });
+
+  it("honors reschedules and changes to proctors and cancellations between tick and claim", async () => {
+    const qa = fixture({ exams: {
+      moved: dlRound("09:00", ["am"]), cancelled: dlRound("09:00", ["am"]),
+    } });
+    const original = qa.db.runTransaction;
+    qa.db.runTransaction = (...args) => {
+      qa.exams.moved = dlRound("13:30", ["pm"]);
+      qa.exams.cancelled.isActive = false;
+      return original(...args);
+    };
+    expect((await runDl(qa, "07:00")).exam).toBe(0);
+    expect((await runDl(qa, "11:30")).exam).toBe(1);
+    expect((await runDl(qa, "15:00")).exam).toBe(0);
+    expect(qa.send.mock.calls.map(([tokens]) => tokens)).toEqual([["synthetic-pm"]]);
+  });
+
+  it("deduplicates overlapping ticks but allows separate same-start rounds and changed start times", async () => {
+    const qa = fixture({ exams: { a: dlRound("09:00", ["am", "pm"]), b: dlRound("09:00", ["am"]) } });
+    const counts = await Promise.all([runDl(qa, "07:00"), runDl(qa, "07:00")]);
+    expect(counts.reduce((sum, row) => sum + row.exam, 0)).toBe(3);
+    expect(new Set(qa.send.mock.calls.map(call => call[3].tag)).size).toBe(3);
+    qa.exams.a.startTime = "17:00";
+    expect((await runDl(qa, "15:00")).exam).toBe(2);
+    expect((await runDl(qa, "15:01")).exam).toBe(0);
+    expect(qa.send).toHaveBeenCalledTimes(5);
+  });
+
+  it("runs the prior-day summary and the two-hour reminder independently at 16:00", async () => {
+    const qa = fixture({ exams: { today: dlRound("18:00", ["am", "muted"]), tomorrow: dlRound("09:00", ["pm"], { date: tuesday }) },
+      users: { am: profile("synthetic-am"), pm: profile("synthetic-pm"), muted: profile("") } });
+    expect((await runDl(qa, "16:00")).exam).toBe(2);
+    expect(qa.send.mock.calls.map(([tokens, , body]) => [tokens, body])).toEqual([
+      [["synthetic-am"], "เริ่ม 18:00 น. 401 · กรุณามาถึง 16:30 น."],
+      [["synthetic-pm"], "เริ่ม 09:00 น. 401"],
+    ]);
+  });
+
+  it("bounds retries to confirmed temporary failure and the delivery window", async () => {
+    const qa = fixture({ exams: { retry: dlRound("09:00", ["am"]), unknown: dlRound("09:00", ["pm"]) } });
+    qa.send.mockResolvedValueOnce(transient).mockRejectedValueOnce(Error("synthetic timeout"));
+    expect((await runDl(qa, "07:00")).exam).toBe(2);
+    expect((await runDl(qa, "07:00")).exam).toBe(0);
+    expect((await runDl(qa, "07:05")).exam).toBe(1);
+    expect((await runDl(qa, "07:06")).exam).toBe(0);
+    expect(qa.send.mock.calls.map(call => call[0])).toEqual([["synthetic-am"], ["synthetic-pm"], ["synthetic-am"]]);
+    const expired = fixture({ exams: { late: dlRound("09:00", ["am"]) } });
+    expect((await runDl(expired, "07:00", monday, dispatchClockAfterClaim(expired, "07:00", "07:30"))).exam).toBe(0);
+    expect(expired.send).not.toHaveBeenCalled();
+  });
+
+
+  function afterDlClaim(qa, edit) {
+    const original = qa.db.runTransaction;
+    qa.db.runTransaction = async (operation, options) => {
+      const claim = await original(operation, options);
+      if (!options?.readOnly && claim) {
+        qa.db.runTransaction = original;
+        await edit();
+      }
+      return claim;
+    };
+  }
+
+  it.each([
+    ["reassignment", round => { round.proctors = ["pm"]; }],
+    ["cancellation", round => { round.isActive = false; }],
+    ["reschedule", round => { round.startTime = "13:30"; }],
+  ])("suppresses a same-day %s after the claim and allows legitimate recovery", async (_label, edit) => {
+    const qa = fixture({ exams: { round: dlRound("09:00", ["am"]) } });
+    afterDlClaim(qa, () => edit(qa.exams.round));
+    expect((await runDl(qa, "07:00")).exam).toBe(0);
+    expect(qa.send).not.toHaveBeenCalled();
+    expect([...qa.dispatches.values()]).toEqual([expect.objectContaining({ status: "unattempted", attempts: 0 })]);
+    qa.exams.round = dlRound("09:00", ["am"]);
+    expect((await runDl(qa, "07:01")).exam).toBe(1);
+    expect((await runDl(qa, "07:02")).exam).toBe(0);
+    expect(qa.send).toHaveBeenCalledExactlyOnceWith(["synthetic-am"], expect.any(String),
+      expect.stringContaining("07:30"), expect.any(Object));
+  });
+
+  it("rebuilds the next-day summary from authoritative rounds and the current token", async () => {
+    const qa = fixture({ exams: {
+      moved: dlRound("09:00", ["am"], { date: tuesday }),
+      staying: dlRound("13:30", ["am"], { date: tuesday }),
+    } });
+    afterDlClaim(qa, () => {
+      qa.exams.moved.proctors = ["pm"];
+      qa.exams.staying.startTime = "14:00";
+      qa.users.am.fcmToken = "synthetic-rotated";
+    });
+    expect((await runDl(qa, "16:00")).exam).toBe(1);
+    expect(qa.send).toHaveBeenCalledExactlyOnceWith(["synthetic-rotated"],
+      "พรุ่งนี้คุณคุมสอบ DL 1 รอบ", "เริ่ม 14:00 น. 401", expect.any(Object));
+    expect((await runDl(qa, "16:01")).exam).toBe(1);
+    expect(qa.send.mock.calls.at(-1)[0]).toEqual(["synthetic-pm"]);
+  });
+
+  it("includes a newly assigned round in the summary after claim and refreshes it on retry", async () => {
+    const qa = fixture({ exams: {
+      morning: dlRound("09:00", ["am"], { date: tuesday }),
+      evening: dlRound("17:00", ["pm"], { date: tuesday }),
+    } });
+    qa.send.mockResolvedValueOnce(transient);
+    afterDlClaim(qa, () => { qa.exams.evening.proctors = ["am"]; });
+    expect((await runDl(qa, "16:00")).exam).toBe(1);
+    expect(qa.send).toHaveBeenCalledExactlyOnceWith(["synthetic-am"],
+      "พรุ่งนี้คุณคุมสอบ DL 2 รอบ", "เริ่ม 09:00 น. 401 · เริ่ม 17:00 น. 401", expect.any(Object));
+
+    afterDlClaim(qa, () => { qa.exams.morning.startTime = "09:30"; });
+    expect((await runDl(qa, "16:01")).exam).toBe(1);
+    expect(qa.send).toHaveBeenNthCalledWith(2, ["synthetic-am"],
+      "พรุ่งนี้คุณคุมสอบ DL 2 รอบ", "เริ่ม 09:30 น. 401 · เริ่ม 17:00 น. 401", expect.any(Object));
+    expect((await runDl(qa, "16:02")).exam).toBe(0);
+    expect(qa.send).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["inactive", users => { users.am.active = false; }],
+    ["missing profile", users => { delete users.am; }],
+    ["revoked token", users => { users.am.fcmToken = ""; }],
+  ])("suppresses the summary if the authorized profile becomes %s after claim", async (_label, edit) => {
+    const qa = fixture({ exams: { round: dlRound("09:00", ["am"], { date: tuesday }) } });
+    afterDlClaim(qa, () => edit(qa.users));
+    expect((await runDl(qa, "16:00")).exam).toBe(0);
+    expect(qa.send).not.toHaveBeenCalled();
+  });
+
+  it("fails closed on an unreadable authority snapshot and preserves a confirmed retry's attempt count", async () => {
+    const qa = fixture({ exams: { round: dlRound("09:00", ["am"]) } });
+    qa.send.mockResolvedValueOnce(transient).mockResolvedValueOnce(transient);
+    expect((await runDl(qa, "07:00")).exam).toBe(1);
+    afterDlClaim(qa, () => {
+      const original = qa.db.runTransaction;
+      qa.db.runTransaction = async (operation, options) => {
+        if (options?.readOnly) {
+          qa.db.runTransaction = original;
+          throw Error("synthetic authority read unavailable");
+        }
+        return original(operation, options);
+      };
+    });
+    await expect(runDl(qa, "07:01")).rejects.toThrow("synthetic authority read unavailable");
+    expect(qa.send).toHaveBeenCalledTimes(1);
+    expect([...qa.dispatches.values()]).toEqual([expect.objectContaining({ status: "retryable", attempts: 1, retryAfter: at("07:01").getTime() })]);
+    expect((await runDl(qa, "07:02")).exam).toBe(1);
+    expect((await runDl(qa, "07:03")).exam).toBe(0);
+    expect(qa.send).toHaveBeenCalledTimes(2);
+  });
+
+  it("bounds the date scans on five-minute ticks and makes no claims on an empty schedule", async () => {
+    const qa = fixture({ exams: {} });
+    qa.db.runTransaction = vi.fn();
+    for (let step = 0; step < 1440; step += 5) {
+      const split = [Math.floor(step / 60), step % 60].map(value => String(value).padStart(2, "0")).join(":");
+      expect(await runDl(qa, split)).toEqual({ exam: 0, missingStart: 0 });
+    }
+    expect(qa.examReads).toHaveLength(291);
+    expect(qa.db.runTransaction).not.toHaveBeenCalled();
+    expect(qa.send).not.toHaveBeenCalled();
+  });
+
+  it("dry-runs with the dedicated key and isolates DL and room HTTP invocations", async () => {
+    const qa = fixture({ exams: { round: dlRound("13:30", ["am"]) } });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(at("11:32"));
+    provider.initFirebase.mockClear().mockReturnValue({ firestore: () => qa.db });
+    provider.sendToTokens.mockClear().mockResolvedValue(accepted);
+    vi.stubEnv("ENABLE_DL_DUTY_PUSH", undefined);
+    vi.stubEnv("DL_DUTY_CRON_SECRET", "synthetic-dl");
+    vi.stubEnv("ROOM_OPERATIONS_CRON_SECRET", "synthetic-room");
+    vi.stubEnv("ENABLE_ROOM_PREPARATION_PUSH", "");
+    vi.stubEnv("ENABLE_ROOM_CLOSING_PUSH", "");
+    const { notifyRouter } = await import("../routes/notify.js");
+    const server = express().use("/api/notify", notifyRouter).listen(0, "127.0.0.1");
+    await new Promise(resolve => server.once("listening", resolve));
+    const post = (route, key) => fetch(`http://127.0.0.1:${server.address().port}/api/notify/${route}`, {
+      method: "POST", headers: { "x-cron-secret": key },
+    });
+    try {
+      expect((await post("dl-proctor-reminders", "synthetic-only")).status).toBe(401);
+      expect((await post("dl-proctor-reminders", "synthetic-room")).status).toBe(401);
+      vi.stubEnv("DL_DUTY_CRON_SECRET", "synthetic-only000");
+      expect((await post("dl-proctor-reminders", "synthetic-only000")).status).toBe(401);
+      vi.stubEnv("DL_DUTY_CRON_SECRET", "synthetic-dl");
+      expect(await (await post("dl-proctor-reminders", "synthetic-dl")).json()).toEqual({ exam: 0, missingStart: 0 });
+      vi.stubEnv("ENABLE_DL_DUTY_PUSH", "true");
+      expect(await (await post("operational-reminders", "synthetic-room")).json()).toEqual({ room: 0, exam: 0 });
+      expect((await post("operational-reminders", "synthetic-dl")).status).toBe(401);
+      expect(provider.initFirebase).not.toHaveBeenCalled();
+      vi.stubEnv("ENABLE_ROOM_PREPARATION_PUSH", "true");
+      expect(await (await post("dl-proctor-reminders", "synthetic-dl")).json()).toEqual({ exam: 1, missingStart: 0 });
+      expect(provider.sendToTokens).toHaveBeenCalledTimes(1);
+      expect(qa.historyReads).toEqual([]);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
     }
   });
 });
