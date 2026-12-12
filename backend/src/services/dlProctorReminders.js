@@ -75,6 +75,11 @@ async function dispatch({ db, rounds, uid, date, summaryDue, due, dispatchNow, s
   const schedule = db.collection("dlExamSchedules");
   const roundRefs = rounds.map(round => schedule.doc(round.id));
   async function readAuthority(tx, refreshSummary = false) {
+    // Match the assignments view: an existing campus membership (including
+    // inactive assignments) excludes the account from this Bangkok DL flow.
+    // Read at claim time and again in the final authority transaction.
+    const membership = await tx.get(db.collection("campusMemberships").doc(uid));
+    if (membership.exists !== false) return { eligible: [], token: null };
     if (refreshSummary) {
       const [profile, snapshot] = await Promise.all([
         tx.get(profileRef), tx.get(roundsForDate(schedule, date)),
