@@ -37,6 +37,7 @@ export function createTrustedCalendarService({ db, timestamp, projectId = TRUSTE
     const productionMutation = production && kind === "mutate" ? await prepareProductionCalendarMutation(draft) : null;
     return db.runTransaction(async tx => {
       // Gate and all conflict/profile queries are transactional on every retry.
+      if (production && (await tx.get(db.doc("campusMemberships/" + uid))).exists) throw denied();
       const profile = await tx.get(db.doc("users/" + uid));
       const user = profile.data();
       if (!profile.exists || user.active !== true || !["admin", "superadmin"].includes(user.role)) throw denied();

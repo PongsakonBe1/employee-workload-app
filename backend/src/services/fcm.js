@@ -11,6 +11,7 @@ import { env } from "../config/env.js";
 import { pushMessageData } from "./pushMessage.js";
 import { readPushReminderSettings } from "./reminderSchedule.js";
 import { matchesNotificationGroup, notificationToken } from "./notificationAudience.js";
+import { sendBangkokMulticast } from "./rayongPushPerimeter.js";
 
 let firebaseApp = null;
 let firestoreDb = null;
@@ -82,7 +83,8 @@ export async function sendToTokens(tokens, title, body, data = {}) {
   };
 
   try {
-    const response = await admin.messaging().sendEachForMulticast(message);
+    const response = await sendBangkokMulticast(firestoreDb, message,
+      authorized => admin.messaging().sendEachForMulticast(authorized));
     console.log(
       `📤 FCM sent: ${response.successCount} success, ${response.failureCount} failed`
     );

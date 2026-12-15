@@ -84,7 +84,11 @@ router.post("/broadcast", async (req, res) => {
     catch { return res.sendStatus(401); }
     
     // ดึง role จาก Firestore users collection
-    const userDoc = await admin.firestore().collection("users").doc(decodedToken.uid).get();
+    const db = admin.firestore();
+    if ((await db.collection("campusMemberships").doc(decodedToken.uid).get()).exists) {
+      return res.status(403).json({ success: false, message: "Forbidden" });
+    }
+    const userDoc = await db.collection("users").doc(decodedToken.uid).get();
     const sender = userDoc.data();
     
     if (sender?.active !== true || sender.role !== "superadmin" || decodedToken.email_verified !== true ||

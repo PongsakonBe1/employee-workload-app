@@ -20,6 +20,14 @@ import { claimShiftReminders, getReminderSettings, getUsersWithoutTodayLog, send
 
 describe("web push payload", () => {
   it("leaves the web display to the service worker and preserves native notifications", async () => {
+    collection.mockReturnValueOnce({ limit: limit => ({ collection: "campusMemberships", limit }) });
+    runTransaction.mockImplementationOnce((callback, options) => {
+      expect(options).toEqual({ readOnly: true });
+      return callback({ get: async query => {
+        expect(query).toEqual({ collection: "campusMemberships", limit: 33 });
+        return { docs: [] };
+      } });
+    });
     await sendToTokens(["synthetic-fcm-device"], "QA title", "QA body", {
       title: "ignored duplicate title",
       url: "/worklogs/new",

@@ -37,6 +37,7 @@ export function createResourceStatusHandler(getFirebase) {
     try {
       if (identity.email_verified !== true || !identity.email) return res.sendStatus(403);
       const db = firebase.firestore();
+      if ((await db.collection("campusMemberships").doc(identity.uid).get()).exists) return res.sendStatus(403);
       const profile = (await db.collection("users").doc(identity.uid).get()).data();
       if (profile?.active !== true || !["staff", "admin", "superadmin"].includes(profile.role) ||
           (profile.role === "superadmin" && profile.email !== identity.email)) return res.sendStatus(403);
