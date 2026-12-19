@@ -32,7 +32,7 @@ const router = Router();
 
 router.get("/my-assignments", async (req, res) => {
   res.set("Cache-Control", "private, no-store");
-  if (process.env.ENABLE_DL_DUTY_PUSH !== "true") return res.sendStatus(404);
+  if (process.env.ENABLE_DL_DUTY_READ !== "true" && process.env.ENABLE_DL_DUTY_PUSH !== "true") return res.sendStatus(404);
   const match = /^Bearer (\S+)$/.exec(req.get("authorization") || "");
   if (!match) return res.sendStatus(401);
   try {
