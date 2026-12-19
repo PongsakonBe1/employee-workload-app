@@ -13,7 +13,7 @@ export function createMyTodayRouter(initFirebase, {
 } = {}) {
   const router = Router({ caseSensitive: true, strict: true });
   const handle = createOwnTodayHandler({
-    enabled: policy.enabled, allowActor: policy.allowActor, clock,
+    enabled: policy.enabled, allowActor: policy.allowActor, displayLeaseFor: policy.displayLeaseFor, clock,
     getFirebase: async () => {
       const firebase = await initFirebase();
       const options = firebase?.options;
