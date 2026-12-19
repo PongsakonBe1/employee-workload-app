@@ -32,7 +32,7 @@ export async function readOwnToday(db, identity, now) {
   }, {readOnly:true});
 }
 
-export function createOwnTodayHandler({ getFirebase, clock = () => new Date(), enabled = () => false, allowActor = () => false }) {
+export function createOwnTodayHandler({ getFirebase, clock = () => new Date(), enabled = () => false, allowActor = () => false, displayLeaseFor = () => null }) {
   return async (req, res) => {
     res.set("Cache-Control", "private, no-store");
     if (!enabled()) return res.sendStatus(404);
@@ -49,7 +49,10 @@ export function createOwnTodayHandler({ getFirebase, clock = () => new Date(), e
       if (!enabled() || !allowActor(identity?.uid)) return res.sendStatus(404);
       const result = await readOwnToday(firebase.firestore(), identity, clock());
       if (!enabled() || !allowActor(identity?.uid)) return res.sendStatus(404);
-      return result === null ? res.sendStatus(403) : res.json(result);
+      if (result === null) return res.sendStatus(403);
+      const displayLease = displayLeaseFor(identity?.uid);
+      if (!displayLease) return res.sendStatus(404);
+      return res.json({ ...result, displayLease });
     } catch {
       return res.sendStatus(503);
     }
