@@ -16,6 +16,7 @@ import { createResourceStatusRouter } from "./routes/resourceStatus.js";
 import { createMyTodayRouter } from "./today/myTodayRouter.js";
 import { initFirebase, sendToTokens } from "./services/fcm.js";
 import { createQuickLogPublisher } from "./services/publishQuickLog.js";
+import { createManagedQuickLogRouter } from "./routes/managedQuickLog.js";
 import { createDirectNotification, createGroupNotification } from "./services/directNotification.js";
 import { mountProductionCalendar } from "./calendar-runtime/backend/src/calendar/production.js";
 
@@ -33,6 +34,10 @@ const composerOptions = {
 };
 app.options(["/api/notify/templates", "/api/notify/direct", "/api/notify/group", "/api/notify/capabilities"], composerCors);
 app.post("/api/notify/templates", composerCors, express.json({ limit: "64kb" }), createQuickLogPublisher(composerOptions));
+// Review hold: legacy Rayong quick writes do not carry a trusted template identity.
+// Keep this unavailable until an independently reviewed, narrowly scoped cutover is approved.
+app.use("/api/managed-quick-log", composerCors, createManagedQuickLogRouter({ getFirebase: initFirebase,
+  timestamp: () => FieldValue.serverTimestamp(), enabled: () => false, bindings: () => null }));
 app.post("/api/notify/direct", composerCors, express.json({ limit: "8kb" }), createDirectNotification(composerOptions));
 app.post("/api/notify/group", composerCors, express.json({ limit: "8kb" }), createGroupNotification(composerOptions));
 app.get("/api/notify/capabilities", composerCors, (_req, res) => {
