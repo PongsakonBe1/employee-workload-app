@@ -12,6 +12,7 @@ import { statsRouter } from "./routes/stats.js";
 import { exportRouter } from "./routes/export.js";
 import { notifyRouter } from "./routes/notify.js";
 import { createResourceStatusRouter } from "./routes/resourceStatus.js";
+import { createMyTodayRouter } from "./today/myTodayRouter.js";
 import { initFirebase, sendToTokens } from "./services/fcm.js";
 import { createQuickLogPublisher } from "./services/publishQuickLog.js";
 import { createDirectNotification, createGroupNotification } from "./services/directNotification.js";
@@ -21,6 +22,7 @@ const app = express();
 
 app.use(helmet());
 app.use("/api/resource-status", createResourceStatusRouter(initFirebase));
+app.use("/api/my-today", createMyTodayRouter(initFirebase));
 const composerOrigins = ["https://labboy-workload-app.web.app", "https://labboy-workload-app.firebaseapp.com", env.clientOrigin].filter(Boolean);
 const composerCors = cors({ origin: composerOrigins, methods: ["GET", "POST", "OPTIONS"], allowedHeaders: ["Authorization", "Content-Type"] });
 const composerOptions = {
