@@ -10,7 +10,8 @@ import { categoriesRouter } from "./routes/categories.js";
 import { workLogsRouter } from "./routes/worklogs.js";
 import { statsRouter } from "./routes/stats.js";
 import { exportRouter } from "./routes/export.js";
-import { notifyRouter } from "./routes/notify.js";
+import { notifyRouter, getMyAssignments } from "./routes/notify.js";
+import { ASSIGNMENTS_PATH, assignmentOriginPolicy } from "./routes/assignmentOriginPolicy.mjs";
 import { createResourceStatusRouter } from "./routes/resourceStatus.js";
 import { createMyTodayRouter } from "./today/myTodayRouter.js";
 import { initFirebase, sendToTokens } from "./services/fcm.js";
@@ -38,6 +39,9 @@ app.get("/api/notify/capabilities", composerCors, (_req, res) => {
   res.set("Cache-Control", "no-store").json({ directPush: composerOptions.pushEnabled() });
 });
 mountProductionCalendar(app, { getFirebase: initFirebase, log: event => console.log(JSON.stringify(event)) });
+// Restrict cross-origin assignment reads without changing shared or composer CORS.
+app.all(ASSIGNMENTS_PATH, assignmentOriginPolicy, getMyAssignments);
+
 // Allow multiple frontend ports for development
 const allowedOrigins = [
   env.clientOrigin,

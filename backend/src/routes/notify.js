@@ -30,7 +30,7 @@ import { notificationAudiences } from "../services/notificationAudience.js";
 
 const router = Router();
 
-router.get("/my-assignments", async (req, res) => {
+export async function getMyAssignments(req, res) {
   res.set("Cache-Control", "private, no-store");
   if (process.env.ENABLE_DL_DUTY_READ !== "true" && process.env.ENABLE_DL_DUTY_PUSH !== "true") return res.sendStatus(404);
   const match = /^Bearer (\S+)$/.exec(req.get("authorization") || "");
@@ -43,7 +43,9 @@ router.get("/my-assignments", async (req, res) => {
     const rows = await currentAssignments(admin.firestore(), identity);
     return rows === null ? res.sendStatus(403) : res.json(rows);
   } catch { return res.sendStatus(503); }
-});
+}
+
+router.get("/my-assignments", getMyAssignments);
 
 /**
  * Health Check Endpoint
