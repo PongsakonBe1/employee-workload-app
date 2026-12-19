@@ -3,6 +3,10 @@ import { validateStagingCalendarRuntime } from "../../backend/src/calendar/stagi
 import { createTrustedCalendarApp } from "./app.js";
 import { createResourceStatusHandler } from "../../backend/src/services/resourceStatusHandler.js";
 import { closeStagingServer } from "./staging-shutdown.js";
+import { createMyTodayRouter } from "../../backend/src/today/myTodayRouter.js";
+import { createOwnerCanaryPolicy } from "../../backend/src/today/ownerCanaryPolicy.js";
+import { scopedTodayQaDb } from "../../backend/src/today/scopedTodayQaDb.js";
+import { todayQaRun } from "../../backend/src/today/todayQaRun.js";
 let runtime;
 try { runtime = validateStagingCalendarRuntime(process.env); }
 catch { console.error("Staging calendar configuration rejected");process.exit(1); }
@@ -26,7 +30,17 @@ const resourceStatus = runtime.resourceStatus ? createResourceStatusHandler(asyn
   const current = await sdk();
   return { auth: () => current.auth, firestore: () => current.db };
 }) : undefined;
-const app = createTrustedCalendarApp({ runtime, resourceStatus, auth: { verifyIdToken: async (...args) => (await sdk()).auth.verifyIdToken(...args) }, execute: async (...args) => (await sdk()).execute(...args), probe: async uid => (await sdk()).probe(uid), log: event => console.log(JSON.stringify(event)) });
+const todayRouter = !runtime.writable && runtime.projectId === "labboy-workload-app-staging"
+  ? createMyTodayRouter(async () => {
+      const current = await sdk();
+      return { options: current.app.options, auth: () => current.auth, firestore: () => scopedTodayQaDb(current.db,todayQaRun.run) };
+    }, {
+      expectedProject: "labboy-workload-app-staging",
+      policy: createOwnerCanaryPolicy(() => ({ENABLE_MY_TODAY_READ:"true",MY_TODAY_CANARY_UID:todayQaRun.uid,MY_TODAY_CANARY_START_MS:String(todayQaRun.start),MY_TODAY_CANARY_EXPIRY_MS:String(todayQaRun.expiry)})),
+      allowedOrigins: ["https://labboy-workload-app-staging.web.app"],
+    })
+  : undefined;
+const app = createTrustedCalendarApp({ runtime, resourceStatus, todayRouter, auth: { verifyIdToken: async (...args) => (await sdk()).auth.verifyIdToken(...args) }, execute: async (...args) => (await sdk()).execute(...args), probe: async uid => (await sdk()).probe(uid), log: event => console.log(JSON.stringify(event)) });
 const server = app.listen(runtime.port, runtime.host, () => console.log(JSON.stringify({ event: "calendar-start", mode: runtime.mode, writesEnabled: runtime.writable })));
 let stopping = false;
 async function stop() {
