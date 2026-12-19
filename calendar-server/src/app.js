@@ -5,10 +5,14 @@ import { TRUSTED_CALENDAR_PROJECT, TRUSTED_CALENDAR_ORIGIN, TRUSTED_CALENDAR_POR
 import { CALENDAR_SERVER_PROTOCOL } from "../../frontend/lib/calendarServerProtocol.js";
 import { createCalendarLimits } from "../../backend/src/calendar/limits.js";
 const errorResponse = (res, status, code, message) => res.status(status).json({ code, message });
-export function createTrustedCalendarApp({ auth, execute, probe, resourceStatus, runtime = { mode: "emulator", projectId: TRUSTED_CALENDAR_PROJECT, apiOrigin: `http://127.0.0.1:${TRUSTED_CALENDAR_PORT}`, origins: [TRUSTED_CALENDAR_ORIGIN], writable: true }, limits = createCalendarLimits(runtime.mode === "emulator" ? { globalLimit: 600, userLimit: 120 } : {}), log = () => {} }) {
+export function createTrustedCalendarApp({ auth, execute, probe, resourceStatus, todayRouter, runtime = { mode: "emulator", projectId: TRUSTED_CALENDAR_PROJECT, apiOrigin: `http://127.0.0.1:${TRUSTED_CALENDAR_PORT}`, origins: [TRUSTED_CALENDAR_ORIGIN], writable: true }, limits = createCalendarLimits(runtime.mode === "emulator" ? { globalLimit: 600, userLimit: 120 } : {}), log = () => {} }) {
   if (runtime.connectivity && runtime.writable) throw new Error("Connectivity cannot run alongside writes");
   if (runtime.resourceStatus && (runtime.connectivity || runtime.writable || typeof resourceStatus !== "function")) throw new Error("Staging resource status must be read-only");
   const app = express();app.disable("x-powered-by");app.use(helmet());
+  if (todayRouter) {
+    if (runtime.mode !== "staging" || runtime.writable || runtime.projectId !== "labboy-workload-app-staging") throw new Error("Today requires read-only staging");
+    app.use("/api/my-today", todayRouter);
+  }
   app.use((req, res, next) => {
     res.set("Cache-Control", "no-store");
     const host = new URL(runtime.apiOrigin).host;
